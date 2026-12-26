@@ -1,5 +1,5 @@
 [project]
-id = "example"
+id = "vt"
 version = "0.1.0"
 mach = "^8"
 src = "src"
@@ -39,10 +39,10 @@ sys  = "windows"
 env  = "msvc"
 abi  = "aapcs64win"
 
-[artifact.example]
+[artifact.vt]
 kind = "bin"
 entry = "bin/main.mach"
-out = "{project.work}/bin/example{artifact.suffix}"
+out = "{project.work}/bin/vt{artifact.suffix}"
 targets = ["*"]
 
 [profile.debug]
