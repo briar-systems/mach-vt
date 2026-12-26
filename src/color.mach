@@ -1,0 +1,163 @@
+# terminal colors: default, 16 ANSI named colors, 256-color palette and 24-bit RGB
+#
+# a zero-initialized Color is Color.default{}, meaning the terminal's own
+# default foreground or background.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.size.usize;
+
+# a 24-bit color
+# ---
+# r: red channel
+# g: green channel
+# b: blue channel
+pub rec Rgb {
+    r: u8;
+    g: u8;
+    b: u8;
+}
+
+# a cell's foreground or background color
+# ---
+# default: the terminal's default color
+# ansi:    one of the 16 named ANSI colors (0..15, bright colors from 8)
+# index:   one of the 256 palette colors
+# rgb:     a 24-bit RGB color
+pub tag Color: u8 {
+    default;
+    ansi:  u8;
+    index: u8;
+    rgb:   Rgb;
+}
+
+pub val DEFAULT:        Color = Color.default{};
+pub val BLACK:          Color = Color.ansi{0};
+pub val RED:            Color = Color.ansi{1};
+pub val GREEN:          Color = Color.ansi{2};
+pub val YELLOW:         Color = Color.ansi{3};
+pub val BLUE:           Color = Color.ansi{4};
+pub val MAGENTA:        Color = Color.ansi{5};
+pub val CYAN:           Color = Color.ansi{6};
+pub val WHITE:          Color = Color.ansi{7};
+pub val BRIGHT_BLACK:   Color = Color.ansi{8};
+pub val BRIGHT_RED:     Color = Color.ansi{9};
+pub val BRIGHT_GREEN:   Color = Color.ansi{10};
+pub val BRIGHT_YELLOW:  Color = Color.ansi{11};
+pub val BRIGHT_BLUE:    Color = Color.ansi{12};
+pub val BRIGHT_MAGENTA: Color = Color.ansi{13};
+pub val BRIGHT_CYAN:    Color = Color.ansi{14};
+pub val BRIGHT_WHITE:   Color = Color.ansi{15};
+
+# the 16 named colors as xterm draws them by default
+val PALETTE: [48]u8 = [48]u8{
+    0, 0, 0,
+    205, 0, 0,
+    0, 205, 0,
+    205, 205, 0,
+    0, 0, 238,
+    205, 0, 205,
+    0, 205, 205,
+    229, 229, 229,
+    127, 127, 127,
+    255, 0, 0,
+    0, 255, 0,
+    255, 255, 0,
+    92, 92, 255,
+    255, 0, 255,
+    0, 255, 255,
+    255, 255, 255
+};
+
+# the channel levels of the 256-color palette's 6x6x6 color cube
+val LEVELS: [6]u8 = [6]u8{0, 95, 135, 175, 215, 255};
+
+# construct a 24-bit RGB color
+# ---
+# r:   red channel
+# g:   green channel
+# b:   blue channel
+# ret: the color
+pub fun rgb(r: u8, g: u8, b: u8) Color {
+    ret Color.rgb{Rgb{r: r, g: g, b: b}};
+}
+
+# construct a 24-bit RGB color from a packed 0xRRGGBB integer
+# ---
+# v:   packed color value
+# ret: the color
+pub fun hex(v: u32) Color {
+    ret rgb(((v >> 16) & 0xFF)::u8, ((v >> 8) & 0xFF)::u8, (v & 0xFF)::u8);
+}
+
+# construct one of the 16 named ANSI colors
+# ---
+# n:   color index 0..15 (clamped to 15)
+# ret: the color
+pub fun ansi(n: u8) Color {
+    if (n > 15) { ret Color.ansi{15}; }
+    ret Color.ansi{n};
+}
+
+# construct one of the 256 palette colors
+# ---
+# n:   palette index 0..255
+# ret: the color
+pub fun index(n: u8) Color {
+    ret Color.index{n};
+}
+
+# whether a color is the terminal's default
+# ---
+# c:   the color
+# ret: true when c is Color.default
+pub fun is_default(c: Color) bool {
+    ret sel c.default;
+}
+
+# whether two colors represent the exact same variant and value
+# ---
+# a:   first color
+# b:   second color
+# ret: true when both colors match
+pub fun same(a: Color, b: Color) bool {
+    if (sel a.default) { ret sel b.default; }
+    or (sel a.ansi)    { ret sel b.ansi && a.ansi == b.ansi; }
+    or (sel a.index)   { ret sel b.index && a.index == b.index; }
+    if (!sel b.rgb)    { ret false; }
+
+    ret a.rgb.r == b.rgb.r && a.rgb.g == b.rgb.g && a.rgb.b == b.rgb.b;
+}
+
+# convert a 256-color palette index to its xterm RGB value
+# ---
+# n:   palette index 0..255
+# ret: corresponding RGB value
+pub fun palette_rgb(n: u8) Rgb {
+    if (n < 16) {
+        val k: usize = n::usize * 3;
+        ret Rgb{r: PALETTE[k], g: PALETTE[k + 1], b: PALETTE[k + 2]};
+    }
+    if (n >= 232) {
+        val v: u8 = 8 + (n - 232) * 10;
+        ret Rgb{r: v, g: v, b: v};
+    }
+
+    val c: u8 = n - 16;
+    ret Rgb{r: LEVELS[(c / 36)::usize], g: LEVELS[((c / 6) % 6)::usize], b: LEVELS[(c % 6)::usize]};
+}
+
+test color__constructors_and_equality {
+    var d: Color;
+    if (!is_default(d) || !same(d, DEFAULT))         { ret 1; }
+    if (!same(RED, ansi(1)))                         { ret 2; }
+    if (!same(ansi(99), BRIGHT_WHITE))               { ret 3; }
+    if (!same(hex(0x112233), rgb(0x11, 0x22, 0x33))) { ret 4; }
+    if (same(ansi(1), index(1)))                     { ret 5; }
+
+    val p: Rgb = palette_rgb(196);
+    if (p.r != 255 || p.g != 0 || p.b != 0) { ret 6; }
+    val g: Rgb = palette_rgb(232);
+    if (g.r != 8 || g.g != 8 || g.b != 8) { ret 7; }
+    ret 0;
+}

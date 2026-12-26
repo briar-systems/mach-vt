@@ -1,0 +1,1849 @@
+# headless VT100/xterm terminal emulator, ANSI stripper, and key encoder
+#
+# Vt maintains an allocator-owned screen grid, an alternate screen buffer, a
+# bounded scrollback ring, a per-instance grapheme store, and an incremental
+# byte parser for UTF-8, C0 controls, ESC/CSI/OSC sequences, SGR styles, scroll
+# regions, and DSR/DA query replies. Zero global mutable state is used, so
+# independent Vt instances may be driven concurrently across threads.
+
+use A: std.allocator;
+use std.collections.slice;
+use std.collections.slice.Slice;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.memory;
+use std.system.capability;
+use std.text.utf8;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+use std.types.view.view;
+
+#[testing]
+use T: std.allocator.testing;
+#[testing]
+use std.types.view.view_eq_str;
+
+use vt.cell;
+use vt.color;
+use vt.key;
+use vt.width;
+
+val PARAMS:       usize = 16;    # maximum CSI parameter slots
+val OSC_CAP:      usize = 1024;  # maximum retained OSC payload bytes
+val GRAPHEME_MAX: usize = 64;    # maximum UTF-8 bytes stored per interned grapheme
+
+def Line: Vector[cell.Glyph];
+
+# parser state machine position
+def State: u8;
+val GROUND: State = 0;
+val ESC:    State = 1;
+val CSI:    State = 2;
+val STRING: State = 3;
+val SKIP:   State = 4;
+
+# saved cursor position and style per screen buffer
+rec Kept {
+    x:  i32;
+    y:  i32;
+    st: cell.Style;
+}
+
+# per-instance deduplicating store for multi-codepoint grapheme clusters
+# ---
+# text:  concatenated UTF-8 bytes of all interned graphemes
+# ends:  exclusive end offset in text for each grapheme index
+# slots: open-addressed hash table storing (index + 1), 0 for empty
+pub rec Graphemes {
+    text:  Vector[u8];
+    ends:  Vector[usize];
+    slots: Vector[u32];
+}
+
+# headless VT100/xterm terminal emulator state
+# ---
+# alloc:         allocator owning all internal buffers
+# rows:          visible screen row count
+# cols:          visible screen column count
+# cells:         active screen grid, rows * cols in row-major order
+# other:         inactive screen grid (main while on alt, alt while on main)
+# alt:           true when the alternate screen buffer is active
+# history:       backing ring storage of scrollback rows
+# history_head:  oldest row slot index in history
+# history_count: number of valid scrollback rows currently stored
+# history_limit: maximum number of scrollback rows to retain (0 disables)
+# graphemes:     per-instance multi-codepoint grapheme store
+# x:             cursor column (0-based)
+# y:             cursor row (0-based)
+# pending:       cursor has reached the right margin and wraps on next printable glyph
+# st:            active SGR cell style
+# top:           top row of DECSTBM scroll region (0-based, inclusive)
+# bot:           bottom row of DECSTBM scroll region (0-based, inclusive)
+# kept:          saved cursor state for main [0] and alt [1] screens
+# show:          cursor visibility (DECTCEM ?25)
+# wrap:          auto-wrap mode (DECAWM ?7)
+# insert:        insert mode (IRM 4)
+# app:           application cursor keys mode (DECCKM ?1)
+# paste:         bracketed paste mode (?2004)
+# last:          last written glyph code for REP (CSI b)
+# last_x:        column of last written glyph, or -1 when invalid
+# last_y:        row of last written glyph
+# state:         current parser state
+# was_esc:       true when previous byte inside a string sequence was ESC
+# param:         parsed CSI numeric parameters
+# nparam:        count of parsed CSI parameters
+# mark:          CSI private marker byte (e.g. '?' or '>'), or 0
+# inter:         CSI intermediate byte, or 0
+# part:          buffered bytes of an incomplete UTF-8 sequence across feeds
+# npart:         count of bytes currently in part
+# reply:         pending DSR/DA query reply bytes for the host to consume
+# osc:           true when current string sequence is an OSC
+# said:          accumulated OSC payload bytes
+# title:         window title last set via OSC 0 or OSC 2
+pub rec Vt {
+    alloc:         *A.Allocator;
+    rows:          i32;
+    cols:          i32;
+    cells:         Line;
+    other:         Line;
+    alt:           bool;
+    history:       Vector[Line];
+    history_head:  usize;
+    history_count: usize;
+    history_limit: usize;
+    graphemes:     Graphemes;
+    x:             i32;
+    y:             i32;
+    pending:       bool;
+    st:            cell.Style;
+    top:           i32;
+    bot:           i32;
+    kept:          [2]Kept;
+    show:          bool;
+    wrap:          bool;
+    insert:        bool;
+    app:           bool;
+    paste:         bool;
+    last:          u32;
+    last_x:        i32;
+    last_y:        i32;
+    state:         State;
+    was_esc:       bool;
+    param:         [PARAMS]i32;
+    nparam:        usize;
+    mark:          u8;
+    inter:         u8;
+    part:          [4]u8;
+    npart:         usize;
+    reply:         Vector[u8];
+    osc:           bool;
+    said:          Vector[u8];
+    title:         Vector[u8];
+}
+
+fun push_byte(out: *Vector[u8], b: u8) err[A.Error] {
+    val r: res[usize, A.Error] = vector.push[u8](out, b);
+    if (sel r.err) { ret err[A.Error].err{r.err}; }
+    ret err[A.Error].ok{};
+}
+
+fun put_bytes(out: *Vector[u8], p: *u8, n: usize) err[A.Error] {
+    if (n == 0) { ret err[A.Error].ok{}; }
+    val r: res[usize, A.Error] = vector.extend[u8](out, slice.make[u8](p, n));
+    if (sel r.err) { ret err[A.Error].err{r.err}; }
+    ret err[A.Error].ok{};
+}
+
+fun put_str(out: *Vector[u8], s: str) err[A.Error] {
+    if (s == nil) { ret err[A.Error].ok{}; }
+    ret put_bytes(out, s, str_len(s));
+}
+
+fun put_int(out: *Vector[u8], v: i64) err[A.Error] {
+    var buf: [24]u8;
+    var n:   usize = 0;
+    var u:   u64   = v::u64;
+    if (v < 0) {
+        val e: err[A.Error] = push_byte(out, '-');
+        if (sel e.err) { ret e; }
+        u = (0 - v)::u64;
+    }
+    for {
+        buf[n] = '0' + (u % 10)::u8;
+        n      = n + 1;
+        u      = u / 10;
+        if (u == 0) { brk; }
+    }
+    for (n > 0) {
+        n = n - 1;
+        val e: err[A.Error] = push_byte(out, buf[n]);
+        if (sel e.err) { ret e; }
+    }
+    ret err[A.Error].ok{};
+}
+
+fun put_glyphs(dst: *Vector[cell.Glyph], src: *cell.Glyph, n: usize) err[A.Error] {
+    if (n == 0) { ret err[A.Error].ok{}; }
+    val r: res[usize, A.Error] = vector.extend[cell.Glyph](dst, slice.make[cell.Glyph](src, n));
+    if (sel r.err) { ret err[A.Error].err{r.err}; }
+    ret err[A.Error].ok{};
+}
+
+fun graphemes_init(g: *Graphemes, a: *A.Allocator) {
+    g.text  = vector.init[u8](a);
+    g.ends  = vector.init[usize](a);
+    g.slots = vector.init[u32](a);
+}
+
+fun graphemes_dnit(g: *Graphemes) {
+    vector.dnit[u8](?g.text);
+    vector.dnit[usize](?g.ends);
+    vector.dnit[u32](?g.slots);
+}
+
+fun graphemes_start(g: *Graphemes, idx: usize) usize {
+    if (idx == 0) { ret 0; }
+    ret g.ends.data[idx - 1];
+}
+
+fun graphemes_eq(g: *Graphemes, idx: usize, s: *u8, n: usize) bool {
+    val from: usize = graphemes_start(g, idx);
+    if (g.ends.data[idx] - from != n) { ret false; }
+    ret memory.equal[u8](?g.text.data[from], s, n);
+}
+
+fun fnv1a(s: *u8, n: usize) u32 {
+    var h: u32   = 2166136261;
+    var i: usize = 0;
+    for (i < n) {
+        h = (h ^ s[i]::u32) * 16777619;
+        i = i + 1;
+    }
+    ret h;
+}
+
+fun graphemes_rehash(g: *Graphemes, cap: usize) err[A.Error] {
+    var fresh: Vector[u32]         = vector.init[u32](g.slots.a);
+    val r:     res[usize, A.Error] = vector.extend_zero[u32](?fresh, cap);
+    if (sel r.err) {
+        vector.dnit[u32](?fresh);
+        ret err[A.Error].err{r.err};
+    }
+
+    var idx: usize = 0;
+    for (idx < g.ends.len) {
+        val from: usize = graphemes_start(g, idx);
+        val len:  usize = g.ends.data[idx] - from;
+        var d:    usize = fnv1a(?g.text.data[from], len)::usize % cap;
+        for (fresh.data[d] != 0) { d = (d + 1) % cap; }
+        fresh.data[d] = (idx + 1)::u32;
+        idx           = idx + 1;
+    }
+
+    vector.dnit[u32](?g.slots);
+    g.slots = fresh;
+    ret err[A.Error].ok{};
+}
+
+fun graphemes_intern(g: *Graphemes, s: *u8, n: usize) res[u32, A.Error] {
+    var cp:   utf8.Codepoint = 0;
+    val took: usize          = utf8.decode(s, n, ?cp);
+    if (took == 0) { ret res[u32, A.Error].ok{utf8.REPLACEMENT}; }
+    if (took == n) { ret res[u32, A.Error].ok{cp}; }
+
+    var len: usize = n;
+    if (len > GRAPHEME_MAX) {
+        len = GRAPHEME_MAX;
+        for (len > 0 && utf8.is_continuation(s[len])) { len = len - 1; }
+        if (len <= took) { ret res[u32, A.Error].ok{cp}; }
+    }
+
+    # keep load factor at or below 50% so probing stays fast
+    if (g.slots.len == 0 || (g.ends.len + 1) * 2 > g.slots.len) {
+        var next_cap: usize = 256;
+        if (g.slots.len >= next_cap) { next_cap = g.slots.len * 2; }
+        val re: err[A.Error] = graphemes_rehash(g, next_cap);
+        if (sel re.err) { ret res[u32, A.Error].err{re.err}; }
+    }
+
+    val cap: usize = g.slots.len;
+    var d:   usize = fnv1a(s, len)::usize % cap;
+    for (g.slots.data[d] != 0) {
+        val idx: usize = (g.slots.data[d] - 1)::usize;
+        if (graphemes_eq(g, idx, s, len)) { ret res[u32, A.Error].ok{cell.GRAPHEME_BIT | idx::u32}; }
+        d = (d + 1) % cap;
+    }
+
+    if (g.ends.len >= 0x7FFF_FFFF) { ret res[u32, A.Error].ok{cp}; }
+
+    val prev_text: usize        = g.text.len;
+    val pe:        err[A.Error] = put_bytes(?g.text, s, len);
+    if (sel pe.err) { ret res[u32, A.Error].err{pe.err}; }
+
+    val pushed: res[usize, A.Error] = vector.push[usize](?g.ends, g.text.len);
+    if (sel pushed.err) {
+        g.text.len = prev_text;
+        ret res[u32, A.Error].err{pushed.err};
+    }
+
+    val id: u32 = g.ends.len::u32;
+    g.slots.data[d] = id;
+    ret res[u32, A.Error].ok{cell.GRAPHEME_BIT | (id - 1)};
+}
+
+fun graphemes_seen(g: *Graphemes, ch: u32, enc: *u8, out_char: *width.Char) *u8 {
+    if (g != nil && cell.is_grapheme(ch)) {
+        val idx: usize = cell.grapheme_index(ch);
+        if (idx < g.ends.len) {
+            val from: usize = graphemes_start(g, idx);
+            val s:    *u8   = ?g.text.data[from];
+            @out_char = width.next(s, g.ends.data[idx] - from);
+            ret s;
+        }
+    }
+    var n: usize = utf8.encode(ch, enc, 4);
+    if (n == 0) { n = utf8.encode(utf8.REPLACEMENT, enc, 4); }
+    @out_char = width.next(enc, n);
+    ret enc;
+}
+
+fun graphemes_cells(g: *Graphemes, ch: u32) i32 {
+    if (ch == 0)                                       { ret 0; }
+    if (ch >= 0x20 && ch < 0x7F)                       { ret 1; }
+    if (!cell.is_grapheme(ch) && width.is_control(ch)) { ret 0; }
+    var enc: [4]u8;
+    var c:   width.Char;
+    graphemes_seen(g, ch, ?enc[0], ?c);
+    ret c.width::i32;
+}
+
+fun graphemes_join(g: *Graphemes, ch: u32, cp: u32, to: *u32) res[bool, A.Error] {
+    # nothing below U+0300 combines with a preceding glyph
+    if (cp < 0x300) { ret res[bool, A.Error].ok{false}; }
+
+    var enc:  [4]u8;
+    var c:    width.Char;
+    var both: [GRAPHEME_MAX + 8]u8;
+    val s:    *u8 = graphemes_seen(g, ch, ?enc[0], ?c);
+
+    var copy_len: usize = c.len;
+    if (copy_len > GRAPHEME_MAX) {
+        copy_len = GRAPHEME_MAX;
+        for (copy_len > 0 && utf8.is_continuation(s[copy_len])) { copy_len = copy_len - 1; }
+    }
+    memory.copy[u8](?both[0], s, copy_len);
+
+    val added: usize = utf8.encode(cp, ?both[copy_len], 4);
+    if (added == 0) { ret res[bool, A.Error].ok{false}; }
+
+    val total: usize = copy_len + added;
+    if (width.next(?both[0], total).len != total) { ret res[bool, A.Error].ok{false}; }
+
+    if (total <= GRAPHEME_MAX) {
+        val interned: res[u32, A.Error] = graphemes_intern(g, ?both[0], total);
+        if (sel interned.err) { ret res[bool, A.Error].err{interned.err}; }
+        @to = interned.ok;
+    }
+    or {
+        @to = ch;
+    }
+    ret res[bool, A.Error].ok{true};
+}
+
+fun blank_with(vt: *Vt) cell.Glyph {
+    var st: cell.Style;
+    st.bg = vt.st.bg;
+    ret cell.blank(st);
+}
+
+fun fill_line(l: *Line, n: usize, g: cell.Glyph) err[A.Error] {
+    l.len = 0;
+    val r: res[usize, A.Error] = vector.reserve[cell.Glyph](l, n);
+    if (sel r.err) { ret err[A.Error].err{r.err}; }
+    var i: usize = 0;
+    for (i < n) {
+        l.data[i] = g;
+        i         = i + 1;
+    }
+    l.len = n;
+    ret err[A.Error].ok{};
+}
+
+fun reset_state(vt: *Vt) {
+    vt.alt     = false;
+    vt.x       = 0;
+    vt.y       = 0;
+    vt.pending = false;
+    vt.st      = cell.Style{};
+    vt.top     = 0;
+    vt.bot     = vt.rows - 1;
+    vt.kept[0] = Kept{};
+    vt.kept[1] = Kept{};
+    vt.show    = true;
+    vt.wrap    = true;
+    vt.insert  = false;
+    vt.app     = false;
+    vt.paste   = false;
+    vt.last    = ' ';
+    vt.last_x  = -1;
+    vt.last_y  = 0;
+    vt.state   = GROUND;
+    vt.was_esc = false;
+    vt.nparam  = 0;
+    vt.mark    = 0;
+    vt.inter   = 0;
+    vt.npart   = 0;
+    vt.osc     = false;
+}
+
+# initialize a headless terminal emulator
+# ---
+# vt:            emulator instance to initialize
+# alloc:         allocator used for screen grids, scrollback, graphemes, and replies
+# rows:          initial row count (>= 1)
+# cols:          initial column count (>= 1)
+# history_limit: maximum scrollback rows kept above the main screen (0 disables)
+# ret:           ok, or allocator/argument error (leaving vt zeroed)
+pub fun init(vt: *Vt, alloc: *A.Allocator, rows: i32, cols: i32, history_limit: usize) err[A.Error] {
+    if (vt == nil || alloc == nil || rows < 1 || cols < 1) {
+        ret err[A.Error].err{A.Error.invalid{}};
+    }
+
+    memory.zero[Vt](vt, 1);
+    vt.alloc         = alloc;
+    vt.rows          = rows;
+    vt.cols          = cols;
+    vt.history_limit = history_limit;
+    vt.cells         = vector.init[cell.Glyph](alloc);
+    vt.other         = vector.init[cell.Glyph](alloc);
+    vt.history       = vector.init[Line](alloc);
+    vt.reply         = vector.init[u8](alloc);
+    vt.said          = vector.init[u8](alloc);
+    vt.title         = vector.init[u8](alloc);
+    graphemes_init(?vt.graphemes, alloc);
+
+    val count: usize        = rows::usize * cols::usize;
+    val blank: cell.Glyph   = cell.blank(cell.Style{});
+    val e1:    err[A.Error] = fill_line(?vt.cells, count, blank);
+    if (sel e1.err) {
+        dnit(vt);
+        ret e1;
+    }
+    val e2: err[A.Error] = fill_line(?vt.other, count, blank);
+    if (sel e2.err) {
+        dnit(vt);
+        ret e2;
+    }
+
+    reset_state(vt);
+    ret err[A.Error].ok{};
+}
+
+# release all memory owned by the emulator and leave it zeroed
+# ---
+# vt: emulator instance to tear down
+pub fun dnit(vt: *Vt) {
+    if (vt == nil) { ret; }
+
+    var i: usize = 0;
+    for (i < vt.history.len) {
+        vector.dnit[cell.Glyph](?vt.history.data[i]);
+        i = i + 1;
+    }
+    vector.dnit[Line](?vt.history);
+    vector.dnit[cell.Glyph](?vt.cells);
+    vector.dnit[cell.Glyph](?vt.other);
+    vector.dnit[u8](?vt.reply);
+    vector.dnit[u8](?vt.said);
+    vector.dnit[u8](?vt.title);
+    graphemes_dnit(?vt.graphemes);
+    memory.zero[Vt](vt, 1);
+}
+
+# pointer to the active screen cell at (x, y)
+# ---
+# vt:  emulator instance
+# x:   column (0-based)
+# y:   row (0-based)
+# ret: pointer to Glyph, or nil if out of bounds
+pub fun at(vt: *Vt, x: i32, y: i32) *cell.Glyph {
+    if (vt == nil || x < 0 || y < 0 || x >= vt.cols || y >= vt.rows) { ret nil; }
+    ret ?vt.cells.data[(y * vt.cols + x)::usize];
+}
+
+# number of lines currently stored in the scrollback ring
+# ---
+# vt:  emulator instance
+# ret: scrollback row count
+pub fun history_len(vt: *Vt) usize {
+    if (vt == nil) { ret 0; }
+    ret vt.history_count;
+}
+
+# borrow a row from the scrollback ring (0 is oldest, history_len - 1 is newest)
+# ---
+# vt:  emulator instance
+# i:   row index
+# ret: borrowed slice of Glyphs (empty if i is out of range)
+pub fun history_row(vt: *Vt, i: usize) Slice[cell.Glyph] {
+    if (vt == nil || i >= vt.history_count || vt.history.len == 0) {
+        ret Slice[cell.Glyph]{};
+    }
+    val idx: usize = (vt.history_head + i) % vt.history.len;
+    ret vector.items[cell.Glyph](?vt.history.data[idx]);
+}
+
+# borrowed view of the window title last set by OSC 0 or OSC 2
+# ---
+# vt:  emulator instance
+# ret: borrowed View over title bytes
+pub fun title(vt: *Vt) View {
+    if (vt == nil || vt.title.len == 0) { ret view(nil, 0); }
+    ret view(vt.title.data, vt.title.len);
+}
+
+# discard any buffered DSR/DA query replies
+# ---
+# vt: emulator instance
+pub fun clear_reply(vt: *Vt) {
+    if (vt == nil) { ret; }
+    vt.reply.len = 0;
+}
+
+# append any buffered DSR/DA query replies to out and clear vt.reply
+# ---
+# vt:  emulator instance
+# out: destination byte vector
+# ret: ok, or allocator/argument error
+pub fun take_reply(vt: *Vt, out: *Vector[u8]) err[A.Error] {
+    if (vt == nil || out == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+    if (vt.reply.len == 0)       { ret err[A.Error].ok{}; }
+    val e: err[A.Error] = put_bytes(out, vt.reply.data, vt.reply.len);
+    if (sel e.err) { ret e; }
+    vt.reply.len = 0;
+    ret err[A.Error].ok{};
+}
+
+# append the UTF-8 bytes of a Glyph.ch value to out
+# ---
+# vt:  emulator instance owning the grapheme store (may be nil for scalar ch)
+# ch:  Glyph.ch value (0 writes nothing)
+# out: destination byte vector
+# ret: ok, or allocator/argument error
+pub fun cell_bytes(vt: *Vt, ch: u32, out: *Vector[u8]) err[A.Error] {
+    if (out == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+    if (ch == 0)    { ret err[A.Error].ok{}; }
+
+    if (cell.is_grapheme(ch)) {
+        if (vt != nil) {
+            val idx: usize = cell.grapheme_index(ch);
+            if (idx < vt.graphemes.ends.len) {
+                val from: usize = graphemes_start(?vt.graphemes, idx);
+                val n:    usize = vt.graphemes.ends.data[idx] - from;
+                ret put_bytes(out, ?vt.graphemes.text.data[from], n);
+            }
+        }
+        var rep: [4]u8;
+        ret put_bytes(out, ?rep[0], utf8.encode(utf8.REPLACEMENT, ?rep[0], 4));
+    }
+
+    var enc: [4]u8;
+    var n:   usize = utf8.encode(ch, ?enc[0], 4);
+    if (n == 0) { n = utf8.encode(utf8.REPLACEMENT, ?enc[0], 4); }
+    ret put_bytes(out, ?enc[0], n);
+}
+
+fun remember(vt: *Vt, y: i32) err[A.Error] {
+    if (vt.history_limit == 0) { ret err[A.Error].ok{}; }
+
+    var n: i32 = vt.cols;
+    for (n > 0) {
+        val g: *cell.Glyph = at(vt, n - 1, y);
+        if (g.ch != ' ' || !sel g.st.bg.default || g.st.attrs != 0) { brk; }
+        n = n - 1;
+    }
+
+    if (vt.history_count < vt.history_limit) {
+        if (vt.history.len < vt.history_limit && vt.history_head == 0 && vt.history_count == vt.history.len) {
+            var row: Line         = vector.init[cell.Glyph](vt.alloc);
+            val pe:  err[A.Error] = put_glyphs(?row, at(vt, 0, y), n::usize);
+            if (sel pe.err) {
+                vector.dnit[cell.Glyph](?row);
+                ret pe;
+            }
+            val pushed: res[usize, A.Error] = vector.push[Line](?vt.history, row);
+            if (sel pushed.err) {
+                vector.dnit[cell.Glyph](?row);
+                ret err[A.Error].err{pushed.err};
+            }
+            vt.history_count = vt.history_count + 1;
+            ret err[A.Error].ok{};
+        }
+
+        val slot: usize = (vt.history_head + vt.history_count) % vt.history.len;
+        val dst:  *Line = ?vt.history.data[slot];
+        dst.len = 0;
+        val pe: err[A.Error] = put_glyphs(dst, at(vt, 0, y), n::usize);
+        if (sel pe.err) { ret pe; }
+        vt.history_count = vt.history_count + 1;
+        ret err[A.Error].ok{};
+    }
+
+    # ring is full: overwrite oldest slot and advance head
+    val slot: usize = vt.history_head;
+    val dst:  *Line = ?vt.history.data[slot];
+    dst.len = 0;
+    val pe: err[A.Error] = put_glyphs(dst, at(vt, 0, y), n::usize);
+    if (sel pe.err) { ret pe; }
+    vt.history_head = (vt.history_head + 1) % vt.history.len;
+    ret err[A.Error].ok{};
+}
+
+# repair any wide character whose half sits at the edge of [x0, x1)
+fun repair_range(vt: *Vt, x0: i32, y: i32, x1: i32) {
+    if (y < 0 || y >= vt.rows) { ret; }
+    if (x0 > 0 && x0 < vt.cols && at(vt, x0, y).ch == 0) {
+        val left: *cell.Glyph = at(vt, x0 - 1, y);
+        @left = cell.blank(left.st);
+    }
+    if (x1 > 0 && x1 < vt.cols && at(vt, x1, y).ch == 0) {
+        val right: *cell.Glyph = at(vt, x1, y);
+        @right = cell.blank(right.st);
+    }
+}
+
+fun clear_range(vt: *Vt, x0: i32, y: i32, x1: i32) {
+    if (x0 >= x1 || y < 0 || y >= vt.rows) { ret; }
+    var lo: i32 = x0;
+    var hi: i32 = x1;
+    if (lo < 0)       { lo = 0; }
+    if (hi > vt.cols) { hi = vt.cols; }
+    repair_range(vt, lo, y, hi);
+    val g: cell.Glyph = blank_with(vt);
+    var x: i32        = lo;
+    for (x < hi) {
+        @at(vt, x, y) = g;
+        x             = x + 1;
+    }
+}
+
+fun scroll_up(vt: *Vt, from: i32, n: i32, save_history: bool) err[A.Error] {
+    var k: i32 = 0;
+    for (k < n) {
+        if (save_history && !vt.alt && from == 0) {
+            val re: err[A.Error] = remember(vt, 0);
+            if (sel re.err) { ret re; }
+        }
+        if (vt.bot > from) {
+            memory.move[cell.Glyph](at(vt, 0, from), at(vt, 0, from + 1), ((vt.bot - from) * vt.cols)::usize);
+        }
+        clear_range(vt, 0, vt.bot, vt.cols);
+        k = k + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+fun scroll_down(vt: *Vt, from: i32, n: i32) {
+    var k: i32 = 0;
+    for (k < n) {
+        if (vt.bot > from) {
+            memory.move[cell.Glyph](at(vt, 0, from + 1), at(vt, 0, from), ((vt.bot - from) * vt.cols)::usize);
+        }
+        clear_range(vt, 0, from, vt.cols);
+        k = k + 1;
+    }
+}
+
+fun line_feed(vt: *Vt) err[A.Error] {
+    if (vt.y == vt.bot)     { ret scroll_up(vt, vt.top, 1, true); }
+    or (vt.y < vt.rows - 1) { vt.y = vt.y + 1; }
+    ret err[A.Error].ok{};
+}
+
+fun reverse_feed(vt: *Vt) {
+    if (vt.y == vt.top) { scroll_down(vt, vt.top, 1); }
+    or (vt.y > 0)       { vt.y = vt.y - 1; }
+}
+
+fun pass_cursor(vt: *Vt, x: i32, w: i32) {
+    vt.x       = x + w;
+    vt.pending = vt.x >= vt.cols;
+    if (vt.pending) { vt.x = vt.cols - 1; }
+}
+
+fun join_last(vt: *Vt, cp: u32) res[bool, A.Error] {
+    if (vt.last_x < 0 || vt.y != vt.last_y) { ret res[bool, A.Error].ok{false}; }
+    val g: *cell.Glyph = at(vt, vt.last_x, vt.last_y);
+    if (g == nil || g.ch == 0) { ret res[bool, A.Error].ok{false}; }
+
+    var past: i32 = vt.x;
+    if (vt.pending) { past = vt.cols; }
+
+    val was: i32 = graphemes_cells(?vt.graphemes, g.ch);
+    var ch:  u32 = 0;
+    if (past != vt.last_x + was) { ret res[bool, A.Error].ok{false}; }
+
+    val jr: res[bool, A.Error] = graphemes_join(?vt.graphemes, g.ch, cp, ?ch);
+    if (sel jr.err) { ret jr; }
+    if (!jr.ok)     { ret jr; }
+
+    val w: i32 = graphemes_cells(?vt.graphemes, ch);
+    if (w > was) {
+        if (vt.last_x + w > vt.cols) {
+            ret res[bool, A.Error].ok{graphemes_cells(?vt.graphemes, cp) == 0};
+        }
+        if (vt.insert && vt.last_x + w < vt.cols) {
+            repair_range(vt, vt.last_x + w, vt.y, vt.cols);
+            memory.move[cell.Glyph](
+                at(vt, vt.last_x + w, vt.y),
+                at(vt, vt.last_x + was, vt.y),
+                (vt.cols - vt.last_x - w)::usize);
+        }
+        repair_range(vt, vt.last_x + 1, vt.y, vt.last_x + 2);
+        @at(vt, vt.last_x + 1, vt.y) = cell.Glyph{ch: 0, st: g.st};
+        pass_cursor(vt, vt.last_x, w);
+    }
+    g.ch    = ch;
+    vt.last = ch;
+    ret res[bool, A.Error].ok{true};
+}
+
+fun write_glyph(vt: *Vt, ch: u32) err[A.Error] {
+    val w: i32 = graphemes_cells(?vt.graphemes, ch);
+    if (w == 0) { ret err[A.Error].ok{}; }
+
+    if (vt.pending && vt.wrap) {
+        vt.x = 0;
+        val le: err[A.Error] = line_feed(vt);
+        if (sel le.err) { ret le; }
+    }
+    vt.pending = false;
+    if (vt.x + w > vt.cols) {
+        if (vt.wrap) {
+            vt.x = 0;
+            val le: err[A.Error] = line_feed(vt);
+            if (sel le.err) { ret le; }
+        }
+        or { vt.x = vt.cols - w; }
+    }
+    if (vt.x < 0) { ret err[A.Error].ok{}; }
+
+    if (vt.insert && vt.x + w < vt.cols) {
+        repair_range(vt, vt.cols - w, vt.y, vt.cols);
+        memory.move[cell.Glyph](at(vt, vt.x + w, vt.y), at(vt, vt.x, vt.y), (vt.cols - vt.x - w)::usize);
+    }
+
+    repair_range(vt, vt.x, vt.y, vt.x + w);
+    @at(vt, vt.x, vt.y) = cell.Glyph{ch: ch, st: vt.st};
+    if (w == 2) { @at(vt, vt.x + 1, vt.y) = cell.Glyph{ch: 0, st: vt.st}; }
+
+    vt.last   = ch;
+    vt.last_x = vt.x;
+    vt.last_y = vt.y;
+    pass_cursor(vt, vt.x, w);
+    ret err[A.Error].ok{};
+}
+
+fun put_cp(vt: *Vt, cp: u32) err[A.Error] {
+    val jr: res[bool, A.Error] = join_last(vt, cp);
+    if (sel jr.err) { ret err[A.Error].err{jr.err}; }
+    if (jr.ok)      { ret err[A.Error].ok{}; }
+    ret write_glyph(vt, cp);
+}
+
+fun clamp(n: i32, lo: i32, hi: i32) i32 {
+    if (n < lo) { ret lo; }
+    if (n > hi) { ret hi; }
+    ret n;
+}
+
+fun move_to(vt: *Vt, x: i32, y: i32) {
+    vt.x       = clamp(x, 0, vt.cols - 1);
+    vt.y       = clamp(y, 0, vt.rows - 1);
+    vt.pending = false;
+}
+
+fun arg(vt: *Vt, i: usize, missing: i32) i32 {
+    if (i >= vt.nparam || vt.param[i] == 0) { ret missing; }
+    ret vt.param[i];
+}
+
+fun swap_screen(vt: *Vt, to_alt: bool, save_cursor: bool, clear_alt: bool) {
+    if (vt.alt == to_alt) { ret; }
+
+    var kept_idx: usize = 0;
+    if (vt.alt)      { kept_idx = 1; }
+    if (save_cursor) { vt.kept[kept_idx] = Kept{x: vt.x, y: vt.y, st: vt.st}; }
+
+    val t: Line = vt.cells;
+    vt.cells  = vt.other;
+    vt.other  = t;
+    vt.alt    = to_alt;
+    vt.top    = 0;
+    vt.bot    = vt.rows - 1;
+    vt.last_x = -1;
+
+    if (to_alt) {
+        if (clear_alt) {
+            var y: i32 = 0;
+            for (y < vt.rows) {
+                clear_range(vt, 0, y, vt.cols);
+                y = y + 1;
+            }
+        }
+        if (save_cursor) { move_to(vt, 0, 0); }
+    }
+    or (save_cursor) {
+        vt.st = vt.kept[0].st;
+        move_to(vt, vt.kept[0].x, vt.kept[0].y);
+    }
+}
+
+fun set_mode(vt: *Vt, on: bool) {
+    var i: usize = 0;
+    for (i < vt.nparam) {
+        val n: i32 = vt.param[i];
+        if (vt.mark == '?') {
+            if (n == 1)    { vt.app = on; }
+            or (n == 7)    { vt.wrap = on; }
+            or (n == 25)   { vt.show = on; }
+            or (n == 2004) { vt.paste = on; }
+            or (n == 47)   { swap_screen(vt, on, false, false); }
+            or (n == 1047) { swap_screen(vt, on, false, true); }
+            or (n == 1049) { swap_screen(vt, on, true, true); }
+        }
+        or (n == 4) { vt.insert = on; }
+        i = i + 1;
+    }
+}
+
+fun long_color(vt: *Vt, i: *usize, out: *color.Color) {
+    if (@i + 2 < vt.nparam && vt.param[@i + 1] == 5) {
+        val n: i32 = clamp(vt.param[@i + 2], 0, 255);
+        @out = color.index(n::u8);
+        @i   = @i + 2;
+    }
+    or (@i + 4 < vt.nparam && vt.param[@i + 1] == 2) {
+        val r: u8 = clamp(vt.param[@i + 2], 0, 255)::u8;
+        val g: u8 = clamp(vt.param[@i + 3], 0, 255)::u8;
+        val b: u8 = clamp(vt.param[@i + 4], 0, 255)::u8;
+        @out = color.rgb(r, g, b);
+        @i   = @i + 4;
+    }
+}
+
+fun rendition(vt: *Vt) {
+    if (vt.nparam == 0) { vt.st = cell.Style{}; }
+    var i: usize = 0;
+    for (i < vt.nparam) {
+        val n: i32 = vt.param[i];
+        if (n == 0)               { vt.st = cell.Style{}; }
+        or (n == 1)               { vt.st.attrs = vt.st.attrs | cell.BOLD; }
+        or (n == 2)               { vt.st.attrs = vt.st.attrs | cell.DIM; }
+        or (n == 3)               { vt.st.attrs = vt.st.attrs | cell.ITALIC; }
+        or (n == 4)               { vt.st.attrs = vt.st.attrs | cell.UNDERLINE; }
+        or (n == 5 || n == 6)     { vt.st.attrs = vt.st.attrs | cell.BLINK; }
+        or (n == 7)               { vt.st.attrs = vt.st.attrs | cell.REVERSE; }
+        or (n == 8)               { vt.st.attrs = vt.st.attrs | cell.HIDDEN; }
+        or (n == 9)               { vt.st.attrs = vt.st.attrs | cell.STRIKE; }
+        or (n == 22)              { vt.st.attrs = vt.st.attrs & ~(cell.BOLD | cell.DIM); }
+        or (n == 23)              { vt.st.attrs = vt.st.attrs & ~cell.ITALIC; }
+        or (n == 24)              { vt.st.attrs = vt.st.attrs & ~cell.UNDERLINE; }
+        or (n == 25)              { vt.st.attrs = vt.st.attrs & ~cell.BLINK; }
+        or (n == 27)              { vt.st.attrs = vt.st.attrs & ~cell.REVERSE; }
+        or (n == 28)              { vt.st.attrs = vt.st.attrs & ~cell.HIDDEN; }
+        or (n == 29)              { vt.st.attrs = vt.st.attrs & ~cell.STRIKE; }
+        or (n >= 30 && n <= 37)   { vt.st.fg = color.ansi((n - 30)::u8); }
+        or (n == 38)              { long_color(vt, ?i, ?vt.st.fg); }
+        or (n == 39)              { vt.st.fg = color.DEFAULT; }
+        or (n >= 40 && n <= 47)   { vt.st.bg = color.ansi((n - 40)::u8); }
+        or (n == 48)              { long_color(vt, ?i, ?vt.st.bg); }
+        or (n == 49)              { vt.st.bg = color.DEFAULT; }
+        or (n >= 90 && n <= 97)   { vt.st.fg = color.ansi((n - 90 + 8)::u8); }
+        or (n >= 100 && n <= 107) { vt.st.bg = color.ansi((n - 100 + 8)::u8); }
+        i = i + 1;
+    }
+}
+
+fun erase_display(vt: *Vt, how: i32) {
+    if (how == 3) {
+        vt.history_head  = 0;
+        vt.history_count = 0;
+        ret;
+    }
+    var y: i32 = 0;
+    for (y < vt.rows) {
+        if (how == 0 && y == vt.y)                                    { clear_range(vt, vt.x, y, vt.cols); }
+        or (how == 1 && y == vt.y)                                    { clear_range(vt, 0, y, vt.x + 1); }
+        or (how == 0 && y > vt.y || how == 1 && y < vt.y || how == 2) { clear_range(vt, 0, y, vt.cols); }
+        y = y + 1;
+    }
+}
+
+fun answer_reply(vt: *Vt, prefix: str, n: i32, suffix: str) err[A.Error] {
+    val e1: err[A.Error] = put_str(?vt.reply, prefix);
+    if (sel e1.err) { ret e1; }
+    if (n >= 0) {
+        val e2: err[A.Error] = put_int(?vt.reply, n::i64);
+        if (sel e2.err) { ret e2; }
+    }
+    ret put_str(?vt.reply, suffix);
+}
+
+fun control(vt: *Vt, final: u8) err[A.Error] {
+    val n: i32 = arg(vt, 0, 1);
+    if (vt.mark == '?' || vt.mark == 0) {
+        if (final == 'h') {
+            set_mode(vt, true);
+            ret err[A.Error].ok{};
+        }
+        if (final == 'l') {
+            set_mode(vt, false);
+            ret err[A.Error].ok{};
+        }
+    }
+    if (vt.mark != 0 || vt.inter != 0) {
+        if (final == 'c' && vt.mark == '>') { ret answer_reply(vt, "\x1b[>0;10;1c", -1, ""); }
+        ret err[A.Error].ok{};
+    }
+
+    if (final == 'A')                 { move_to(vt, vt.x, vt.y - n); }
+    or (final == 'B' || final == 'e') { move_to(vt, vt.x, vt.y + n); }
+    or (final == 'C' || final == 'a') { move_to(vt, vt.x + n, vt.y); }
+    or (final == 'D')                 { move_to(vt, vt.x - n, vt.y); }
+    or (final == 'E')                 { move_to(vt, 0, vt.y + n); }
+    or (final == 'F')                 { move_to(vt, 0, vt.y - n); }
+    or (final == 'G' || final == '`') { move_to(vt, n - 1, vt.y); }
+    or (final == 'd')                 { move_to(vt, vt.x, n - 1); }
+    or (final == 'H' || final == 'f') { move_to(vt, arg(vt, 1, 1) - 1, n - 1); }
+    or (final == 'J')                 { erase_display(vt, arg(vt, 0, 0)); }
+    or (final == 'K') {
+        val how: i32 = arg(vt, 0, 0);
+        if (how == 0) { clear_range(vt, vt.x, vt.y, vt.cols); }
+        or (how == 1) { clear_range(vt, 0, vt.y, vt.x + 1); }
+        or            { clear_range(vt, 0, vt.y, vt.cols); }
+    }
+    or (final == 'L') {
+        if (vt.y >= vt.top && vt.y <= vt.bot) {
+            scroll_down(vt, vt.y, clamp(n, 1, vt.bot - vt.y + 1));
+        }
+    }
+    or (final == 'M') {
+        if (vt.y >= vt.top && vt.y <= vt.bot) {
+            ret scroll_up(vt, vt.y, clamp(n, 1, vt.bot - vt.y + 1), false);
+        }
+    }
+    or (final == 'P') {
+        val k: i32 = clamp(n, 1, vt.cols - vt.x);
+        repair_range(vt, vt.x, vt.y, vt.x + k);
+        memory.move[cell.Glyph](at(vt, vt.x, vt.y), at(vt, vt.x + k, vt.y), (vt.cols - vt.x - k)::usize);
+        clear_range(vt, vt.cols - k, vt.y, vt.cols);
+    }
+    or (final == '@') {
+        val k: i32 = clamp(n, 1, vt.cols - vt.x);
+        repair_range(vt, vt.cols - k, vt.y, vt.cols);
+        repair_range(vt, vt.x, vt.y, vt.x + 1);
+        memory.move[cell.Glyph](at(vt, vt.x + k, vt.y), at(vt, vt.x, vt.y), (vt.cols - vt.x - k)::usize);
+        clear_range(vt, vt.x, vt.y, vt.x + k);
+    }
+    or (final == 'X') { clear_range(vt, vt.x, vt.y, clamp(vt.x + n, 0, vt.cols)); }
+    or (final == 'S') { ret scroll_up(vt, vt.top, clamp(n, 1, vt.bot - vt.top + 1), true); }
+    or (final == 'T') { scroll_down(vt, vt.top, clamp(n, 1, vt.bot - vt.top + 1)); }
+    or (final == 'b') {
+        var k: i32 = clamp(n, 1, vt.cols * vt.rows);
+        for (k > 0) {
+            val we: err[A.Error] = write_glyph(vt, vt.last);
+            if (sel we.err) { ret we; }
+            k = k - 1;
+        }
+    }
+    or (final == 'm') { rendition(vt); }
+    or (final == 'r') {
+        val top: i32 = arg(vt, 0, 1) - 1;
+        val bot: i32 = arg(vt, 1, vt.rows) - 1;
+        if (top >= 0 && top < bot && bot < vt.rows) {
+            vt.top = top;
+            vt.bot = bot;
+        }
+        or (vt.nparam == 0) {
+            vt.top = 0;
+            vt.bot = vt.rows - 1;
+        }
+        move_to(vt, 0, 0);
+    }
+    or (final == 's') { vt.kept[vt.alt::u8] = Kept{x: vt.x, y: vt.y, st: vt.st}; }
+    or (final == 'u') {
+        vt.st = vt.kept[vt.alt::u8].st;
+        move_to(vt, vt.kept[vt.alt::u8].x, vt.kept[vt.alt::u8].y);
+    }
+    or (final == 'n') {
+        if (arg(vt, 0, 0) == 5) { ret answer_reply(vt, "\x1b[0n", -1, ""); }
+        if (arg(vt, 0, 0) == 6) {
+            val e: err[A.Error] = answer_reply(vt, "\x1b[", vt.y + 1, ";");
+            if (sel e.err) { ret e; }
+            ret answer_reply(vt, "", vt.x + 1, "R");
+        }
+    }
+    or (final == 'c') { ret answer_reply(vt, "\x1b[?62;22c", -1, ""); }
+
+    ret err[A.Error].ok{};
+}
+
+fun escape(vt: *Vt, b: u8) err[A.Error] {
+    vt.state = GROUND;
+    if (b == '[') {
+        vt.state  = CSI;
+        vt.nparam = 0;
+        vt.mark   = 0;
+        vt.inter  = 0;
+        var i: usize = 0;
+        for (i < PARAMS) {
+            vt.param[i] = 0;
+            i           = i + 1;
+        }
+    }
+    or (b == ']' || b == 'P' || b == '_' || b == '^' || b == 'X') {
+        vt.state    = STRING;
+        vt.was_esc  = false;
+        vt.osc      = b == ']';
+        vt.said.len = 0;
+    }
+    or (b == '(' || b == ')' || b == '*' || b == '+' || b == '#' || b == '%' || b == ' ') {
+        vt.state = SKIP;
+    }
+    or (b == '7') { vt.kept[vt.alt::u8] = Kept{x: vt.x, y: vt.y, st: vt.st}; }
+    or (b == '8') {
+        vt.st = vt.kept[vt.alt::u8].st;
+        move_to(vt, vt.kept[vt.alt::u8].x, vt.kept[vt.alt::u8].y);
+    }
+    or (b == 'D') { ret line_feed(vt); }
+    or (b == 'M') { reverse_feed(vt); }
+    or (b == 'E') {
+        vt.x = 0;
+        ret line_feed(vt);
+    }
+    or (b == 'c') {
+        swap_screen(vt, false, false, false);
+        reset_state(vt);
+        erase_display(vt, 2);
+        vt.history_head  = 0;
+        vt.history_count = 0;
+        vt.title.len     = 0;
+    }
+    ret err[A.Error].ok{};
+}
+
+fun sequence(vt: *Vt, b: u8) err[A.Error] {
+    if (b >= '0' && b <= '9') {
+        if (vt.nparam == 0) { vt.nparam = 1; }
+        val at_idx: usize = vt.nparam - 1;
+        if (vt.param[at_idx] < 100000) { vt.param[at_idx] = vt.param[at_idx] * 10 + (b - '0')::i32; }
+    }
+    or (b == ';' || b == ':') {
+        if (vt.nparam == 0)     { vt.nparam = 1; }
+        if (vt.nparam < PARAMS) { vt.nparam = vt.nparam + 1; }
+    }
+    or (b >= 0x3C && b <= 0x3F) { vt.mark = b; }
+    or (b >= 0x20 && b <= 0x2F) { vt.inter = b; }
+    or (b >= 0x40 && b <= 0x7E) {
+        vt.state = GROUND;
+        ret control(vt, b);
+    }
+    or (b == 0x1B)              { vt.state = ESC; }
+    or (b == 0x18 || b == 0x1A) { vt.state = GROUND; }
+    ret err[A.Error].ok{};
+}
+
+fun plain(vt: *Vt, b: u8) err[A.Error] {
+    # an incomplete UTF-8 sequence interrupted by a non-continuation byte yields U+FFFD first
+    if (vt.npart > 0 && (b < 0x80 || b >= 0xC0)) {
+        vt.npart = 0;
+        val re: err[A.Error] = put_cp(vt, utf8.REPLACEMENT);
+        if (sel re.err) { ret re; }
+    }
+
+    if (b == 0x1B) { vt.state = ESC; }
+    or (b == '\r') { move_to(vt, 0, vt.y); }
+    or (b == '\n' || b == 0x0B || b == 0x0C) {
+        vt.pending = false;
+        ret line_feed(vt);
+    }
+    or (b == 0x08)             { move_to(vt, vt.x - 1, vt.y); }
+    or (b == '\t')             { move_to(vt, (vt.x / 8 + 1) * 8, vt.y); }
+    or (b >= 0x20 && b < 0x7F) { ret put_cp(vt, b::u32); }
+    or (b >= 0x80) {
+        vt.part[vt.npart] = b;
+        vt.npart          = vt.npart + 1;
+        var need: usize = 2;
+        if (vt.part[0] >= 0xF8) { need = 1; }
+        or (vt.part[0] >= 0xF0) { need = 4; }
+        or (vt.part[0] >= 0xE0) { need = 3; }
+        or (vt.part[0] < 0xC0)  { need = 1; }
+        if (vt.npart >= need) {
+            var cp: utf8.Codepoint = 0;
+            if (utf8.decode(?vt.part[0], vt.npart, ?cp) == 0) { cp = utf8.REPLACEMENT; }
+            vt.npart = 0;
+            ret put_cp(vt, cp);
+        }
+    }
+    ret err[A.Error].ok{};
+}
+
+fun commit_osc(vt: *Vt) err[A.Error] {
+    val d: *u8 = vt.said.data;
+    if (vt.said.len < 2 || (d[0] != '0' && d[0] != '2') || d[1] != ';') { ret err[A.Error].ok{}; }
+    vt.title.len = 0;
+    ret put_bytes(?vt.title, ?d[2], vt.said.len - 2);
+}
+
+# feed raw terminal output bytes into the emulator
+# ---
+# vt:   emulator instance
+# data: input byte buffer
+# len:  number of bytes to process
+# ret:  ok, or allocator/argument error
+pub fun feed(vt: *Vt, data: *u8, len: usize) err[A.Error] {
+    if (vt == nil)   { ret err[A.Error].err{A.Error.invalid{}}; }
+    if (len == 0)    { ret err[A.Error].ok{}; }
+    if (data == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+
+    var i: usize = 0;
+    for (i < len) {
+        val b: u8 = data[i];
+        i = i + 1;
+        if (vt.state == GROUND) {
+            val e: err[A.Error] = plain(vt, b);
+            if (sel e.err) { ret e; }
+        }
+        or (vt.state == ESC) {
+            if (b == 0x18 || b == 0x1A) { vt.state = GROUND; }
+            or {
+                val e: err[A.Error] = escape(vt, b);
+                if (sel e.err) { ret e; }
+            }
+        }
+        or (vt.state == CSI) {
+            if (b < 0x20 && b != 0x1B && b != 0x18 && b != 0x1A) {
+                val e: err[A.Error] = plain(vt, b);
+                if (sel e.err) { ret e; }
+            }
+            or {
+                val e: err[A.Error] = sequence(vt, b);
+                if (sel e.err) { ret e; }
+            }
+        }
+        or (vt.state == SKIP) { vt.state = GROUND; }
+        or {
+            if (b == 0x18 || b == 0x1A) { vt.state = GROUND; }
+            or (b == 0x07 || vt.was_esc && b == '\\') {
+                vt.state = GROUND;
+                if (vt.osc) {
+                    val e: err[A.Error] = commit_osc(vt);
+                    if (sel e.err) { ret e; }
+                }
+            }
+            or (vt.osc && b != 0x1B && vt.said.len < OSC_CAP) {
+                val e: err[A.Error] = push_byte(?vt.said, b);
+                if (sel e.err) { ret e; }
+            }
+            vt.was_esc = b == 0x1B;
+        }
+    }
+    ret err[A.Error].ok{};
+}
+
+# resize the screen grid, pushing top rows into scrollback to keep the cursor visible
+# ---
+# vt:   emulator instance
+# rows: new row count (>= 1)
+# cols: new column count (>= 1)
+# ret:  ok, or allocator/argument error (leaving vt intact on failure)
+pub fun resize(vt: *Vt, rows: i32, cols: i32) err[A.Error] {
+    if (vt == nil || rows < 1 || cols < 1)  { ret err[A.Error].err{A.Error.invalid{}}; }
+    if (rows == vt.rows && cols == vt.cols) { ret err[A.Error].ok{}; }
+
+    val count:       usize      = rows::usize * cols::usize;
+    val blank:       cell.Glyph = cell.blank(cell.Style{});
+    var fresh_cells: Line       = vector.init[cell.Glyph](vt.alloc);
+    var fresh_other: Line       = vector.init[cell.Glyph](vt.alloc);
+
+    val e1: err[A.Error] = fill_line(?fresh_cells, count, blank);
+    if (sel e1.err) {
+        vector.dnit[cell.Glyph](?fresh_cells);
+        ret e1;
+    }
+    val e2: err[A.Error] = fill_line(?fresh_other, count, blank);
+    if (sel e2.err) {
+        vector.dnit[cell.Glyph](?fresh_cells);
+        vector.dnit[cell.Glyph](?fresh_other);
+        ret e2;
+    }
+
+    var drop: i32 = 0;
+    if (vt.y >= rows) { drop = vt.y - rows + 1; }
+    var k: i32 = 0;
+    for (k < drop && !vt.alt) {
+        val ek: err[A.Error] = remember(vt, k);
+        if (sel ek.err) {
+            vector.dnit[cell.Glyph](?fresh_cells);
+            vector.dnit[cell.Glyph](?fresh_other);
+            ret ek;
+        }
+        k = k + 1;
+    }
+
+    var old_both:   [2]*Line = [2]*Line{?vt.cells, ?vt.other};
+    var fresh_both: [2]*Line = [2]*Line{?fresh_cells, ?fresh_other};
+    var s:          usize    = 0;
+    for (s < 2) {
+        var from: i32 = 0;
+        if (s == 0) { from = drop; }
+        var y: i32 = 0;
+        for (y < rows && y + from < vt.rows) {
+            var x: i32 = 0;
+            for (x < cols && x < vt.cols) {
+                fresh_both[s].data[(y * cols + x)::usize] = old_both[s].data[((y + from) * vt.cols + x)::usize];
+                x                                         = x + 1;
+            }
+            # replace a wide character cut at the right edge with a space
+            if (cols < vt.cols && old_both[s].data[((y + from) * vt.cols + cols)::usize].ch == 0) {
+                val edge: *cell.Glyph = ?fresh_both[s].data[(y * cols + cols - 1)::usize];
+                @edge = cell.blank(edge.st);
+            }
+            y = y + 1;
+        }
+        s = s + 1;
+    }
+
+    vector.dnit[cell.Glyph](?vt.cells);
+    vector.dnit[cell.Glyph](?vt.other);
+    vt.cells     = fresh_cells;
+    vt.other     = fresh_other;
+    vt.rows      = rows;
+    vt.cols      = cols;
+    vt.top       = 0;
+    vt.bot       = rows - 1;
+    vt.last_x    = -1;
+    vt.kept[0].x = clamp(vt.kept[0].x, 0, cols - 1);
+    vt.kept[0].y = clamp(vt.kept[0].y, 0, rows - 1);
+    vt.kept[1].x = clamp(vt.kept[1].x, 0, cols - 1);
+    vt.kept[1].y = clamp(vt.kept[1].y, 0, rows - 1);
+    move_to(vt, vt.x, vt.y - drop);
+    ret err[A.Error].ok{};
+}
+
+# render the visible screen grid into right-trimmed UTF-8 lines separated by '\n'
+# ---
+# vt:  emulator instance
+# out: destination byte vector
+# ret: ok, or allocator/argument error
+pub fun snapshot_text(vt: *Vt, out: *Vector[u8]) err[A.Error] {
+    if (vt == nil || out == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+
+    var y: i32 = 0;
+    for (y < vt.rows) {
+        if (y > 0) {
+            val nl: err[A.Error] = push_byte(out, '\n');
+            if (sel nl.err) { ret nl; }
+        }
+
+        var end: i32 = vt.cols;
+        for (end > 0) {
+            val g: *cell.Glyph = at(vt, end - 1, y);
+            if (g.ch != ' ') { brk; }
+            end = end - 1;
+        }
+
+        var x: i32 = 0;
+        for (x < end) {
+            val g: *cell.Glyph = at(vt, x, y);
+            if (g.ch != 0) {
+                val ce: err[A.Error] = cell_bytes(vt, g.ch, out);
+                if (sel ce.err) { ret ce; }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    ret err[A.Error].ok{};
+}
+
+# strip ANSI, VT, OSC, and control sequences from raw bytes into clean UTF-8 text
+#
+# preserves '\n' and '\t' and valid non-control UTF-8 characters.
+# ---
+# src: input byte buffer
+# len: input length in bytes
+# out: destination byte vector
+# ret: ok, or allocator/argument error
+pub fun strip_ansi(src: *u8, len: usize, out: *Vector[u8]) err[A.Error] {
+    if (out == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+    if (len == 0)   { ret err[A.Error].ok{}; }
+    if (src == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+
+    var state:   State = GROUND;
+    var was_esc: bool  = false;
+    var i:       usize = 0;
+    for (i < len) {
+        val b: u8 = src[i];
+        if (state == GROUND) {
+            if (b == 0x1B) {
+                state = ESC;
+                i     = i + 1;
+            }
+            or (b == '\n' || b == '\t') {
+                val e: err[A.Error] = push_byte(out, b);
+                if (sel e.err) { ret e; }
+                i = i + 1;
+            }
+            or (b < 0x20 || b == 0x7F) {
+                i = i + 1;
+            }
+            or (b < 0x80) {
+                val e: err[A.Error] = push_byte(out, b);
+                if (sel e.err) { ret e; }
+                i = i + 1;
+            }
+            or {
+                var cp:   utf8.Codepoint = 0;
+                val took: usize          = utf8.decode(?src[i], len - i, ?cp);
+                if (took == 0) {
+                    var rep: [4]u8;
+                    val e:   err[A.Error] = put_bytes(out, ?rep[0], utf8.encode(utf8.REPLACEMENT, ?rep[0], 4));
+                    if (sel e.err) { ret e; }
+                    i = i + 1;
+                }
+                or {
+                    if (!width.is_control(cp)) {
+                        val e: err[A.Error] = put_bytes(out, ?src[i], took);
+                        if (sel e.err) { ret e; }
+                    }
+                    i = i + took;
+                }
+            }
+        }
+        or (state == ESC) {
+            i = i + 1;
+            if (b == '[') { state = CSI; }
+            or (b == ']' || b == 'P' || b == '_' || b == '^' || b == 'X') {
+                state   = STRING;
+                was_esc = false;
+            }
+            or (b == '(' || b == ')' || b == '*' || b == '+' || b == '#' || b == '%' || b == ' ') {
+                state = SKIP;
+            }
+            or { state = GROUND; }
+        }
+        or (state == CSI) {
+            if (b == 0x1B) {
+                state = ESC;
+                i     = i + 1;
+            }
+            or (b == 0x18 || b == 0x1A) {
+                state = GROUND;
+                i     = i + 1;
+            }
+            or (b == '\n' || b == '\t') {
+                val e: err[A.Error] = push_byte(out, b);
+                if (sel e.err) { ret e; }
+                i = i + 1;
+            }
+            or (b < 0x20) {
+                i = i + 1;
+            }
+            or (b >= 0x40 && b <= 0x7E) {
+                state = GROUND;
+                i     = i + 1;
+            }
+            or { i = i + 1; }
+        }
+        or (state == SKIP) {
+            state = GROUND;
+            i     = i + 1;
+        }
+        or {
+            i = i + 1;
+            if (b == 0x18 || b == 0x1A || b == 0x07 || (was_esc && b == '\\')) {
+                state = GROUND;
+            }
+            was_esc = b == 0x1B;
+        }
+    }
+    ret err[A.Error].ok{};
+}
+
+fun csi_key(out: *Vector[u8], mods: u8, n: i32, final: u8) err[A.Error] {
+    var m: i32 = 1;
+    if ((mods & key.SHIFT) != 0) { m = m + 1; }
+    if ((mods & key.ALT) != 0)   { m = m + 2; }
+    if ((mods & key.CTRL) != 0)  { m = m + 4; }
+
+    val e1: err[A.Error] = put_str(out, "\x1b[");
+    if (sel e1.err) { ret e1; }
+    if (m > 1 || final == '~') {
+        val e2: err[A.Error] = put_int(out, n::i64);
+        if (sel e2.err) { ret e2; }
+    }
+    if (m > 1) {
+        val e3: err[A.Error] = push_byte(out, ';');
+        if (sel e3.err) { ret e3; }
+        val e4: err[A.Error] = put_int(out, m::i64);
+        if (sel e4.err) { ret e4; }
+    }
+    ret push_byte(out, final);
+}
+
+# encode a Key into VT escape bytes respecting vt.app (DECCKM) and modifiers
+# ---
+# vt:  emulator instance (may be nil, treated as vt.app == false)
+# k:   key press to encode
+# out: destination byte vector
+# ret: ok, or allocator/argument error
+pub fun encode_key(vt: *Vt, k: key.Key, out: *Vector[u8]) err[A.Error] {
+    if (out == nil) { ret err[A.Error].err{A.Error.invalid{}}; }
+
+    val ctrl: bool = (k.mods & key.CTRL) != 0;
+    val alt:  bool = (k.mods & key.ALT) != 0;
+    val app:  bool = vt != nil && vt.app;
+
+    if (sel k.kind.char) {
+        val c: u32 = k.kind.char;
+        if (alt) {
+            val e: err[A.Error] = push_byte(out, 0x1B);
+            if (sel e.err) { ret e; }
+        }
+        if (ctrl && (c == ' ' || c == '@' || c == '2')) { ret push_byte(out, 0); }
+        or (ctrl && c >= 'a' && c <= 'z')               { ret push_byte(out, (c - 'a' + 1)::u8); }
+        or (ctrl && c >= 'A' && c <= '_')               { ret push_byte(out, (c - '@')::u8); }
+        or (ctrl && c == '?')                           { ret push_byte(out, 0x7F); }
+
+        var enc: [4]u8;
+        ret put_bytes(out, ?enc[0], utf8.encode(c, ?enc[0], 4));
+    }
+
+    val sp: key.Special = k.kind.special;
+    if (sp == key.ENTER) {
+        if (alt) {
+            val e: err[A.Error] = push_byte(out, 0x1B);
+            if (sel e.err) { ret e; }
+        }
+        ret push_byte(out, '\r');
+    }
+    or (sp == key.TAB) {
+        if ((k.mods & key.SHIFT) != 0) { ret put_str(out, "\x1b[Z"); }
+        if (alt) {
+            val e: err[A.Error] = push_byte(out, 0x1B);
+            if (sel e.err) { ret e; }
+        }
+        ret push_byte(out, '\t');
+    }
+    or (sp == key.BACKSPACE) {
+        if (alt) {
+            val e: err[A.Error] = push_byte(out, 0x1B);
+            if (sel e.err) { ret e; }
+        }
+        if (ctrl) { ret push_byte(out, 0x08); }
+        ret push_byte(out, 0x7F);
+    }
+    or (sp == key.ESCAPE) {
+        if (alt) {
+            val e: err[A.Error] = push_byte(out, 0x1B);
+            if (sel e.err) { ret e; }
+        }
+        ret push_byte(out, 0x1B);
+    }
+    or (sp == key.UP || sp == key.DOWN || sp == key.LEFT || sp == key.RIGHT) {
+        var final: u8 = 'A';
+        if (sp == key.DOWN)  { final = 'B'; }
+        if (sp == key.RIGHT) { final = 'C'; }
+        if (sp == key.LEFT)  { final = 'D'; }
+        if (app && k.mods == 0) {
+            val e: err[A.Error] = put_str(out, "\x1bO");
+            if (sel e.err) { ret e; }
+            ret push_byte(out, final);
+        }
+        ret csi_key(out, k.mods, 1, final);
+    }
+    or (sp == key.HOME)      { ret csi_key(out, k.mods, 1, 'H'); }
+    or (sp == key.END)       { ret csi_key(out, k.mods, 1, 'F'); }
+    or (sp == key.INSERT)    { ret csi_key(out, k.mods, 2, '~'); }
+    or (sp == key.DELETE)    { ret csi_key(out, k.mods, 3, '~'); }
+    or (sp == key.PAGE_UP)   { ret csi_key(out, k.mods, 5, '~'); }
+    or (sp == key.PAGE_DOWN) { ret csi_key(out, k.mods, 6, '~'); }
+    or (sp >= key.F1 && sp <= key.F12) {
+        val f: key.Special = sp - key.F1;
+        if (f < 4) {
+            if (k.mods == 0) {
+                val e: err[A.Error] = put_str(out, "\x1bO");
+                if (sel e.err) { ret e; }
+                ret push_byte(out, 'P' + f::u8);
+            }
+            ret csi_key(out, k.mods, 1, 'P' + f::u8);
+        }
+        val codes: [8]i32 = [8]i32{15, 17, 18, 19, 20, 21, 23, 24};
+        ret csi_key(out, k.mods, codes[(f - 4)::usize], '~');
+    }
+
+    ret err[A.Error].ok{};
+}
+
+#[testing]
+fun feed_str(vt: *Vt, s: str) err[A.Error] {
+    ret feed(vt, s, str_len(s));
+}
+
+#[testing]
+fun row_is(vt: *Vt, y: i32, want: str) bool {
+    var x: i32 = 0;
+    for (want[x] != 0) {
+        val g: *cell.Glyph = at(vt, x, y);
+        if (g == nil || g.ch != want[x]::u32) { ret false; }
+        x = x + 1;
+    }
+    ret x >= vt.cols || at(vt, x, y).ch == ' ';
+}
+
+#[testing]
+fun bytes_eq_str(b: *Vector[u8], want: str) bool {
+    val n: usize = str_len(want);
+    if (b.len != n) { ret false; }
+    if (n == 0)     { ret true; }
+    ret memory.equal[u8](b.data, want, n);
+}
+
+#[testing]
+fun failed(e: err[A.Error]) bool {
+    ret sel e.err;
+}
+
+test screen__sgr_attributes_and_colors {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt: Vt;
+    if (failed(init(?vt, T.allocator_of(?t), 4, 20, 10))) { ret 2; }
+    fin { dnit(?vt); }
+
+    if (failed(feed_str(?vt, "\x1b[1;2;3;4;5;7;8;9mA\x1b[22;23;24;25;27;28;29mB"))) { ret 3; }
+    val a:         *cell.Glyph = at(?vt, 0, 0);
+    val b:         *cell.Glyph = at(?vt, 1, 0);
+    val all_attrs: u8          = cell.BOLD | cell.DIM | cell.ITALIC | cell.UNDERLINE | cell.BLINK | cell.REVERSE | cell.HIDDEN | cell.STRIKE;
+    if (a.ch != 'A' || a.st.attrs != all_attrs) { ret 4; }
+    if (b.ch != 'B' || b.st.attrs != 0)         { ret 5; }
+
+    # standard, bright, 256-color, and 24-bit RGB foreground & background
+    if (failed(feed_str(?vt, "\r\n\x1b[31;104mC\x1b[92;48;5;208mD\x1b[38;2;10;20;30;48;2;40;50;60mE\x1b[39;49mF"))) { ret 6; }
+    val c: *cell.Glyph = at(?vt, 0, 1);
+    val d: *cell.Glyph = at(?vt, 1, 1);
+    val e: *cell.Glyph = at(?vt, 2, 1);
+    val f: *cell.Glyph = at(?vt, 3, 1);
+    if (!color.same(c.st.fg, color.RED) || !color.same(c.st.bg, color.BRIGHT_BLUE))                 { ret 7; }
+    if (!color.same(d.st.fg, color.BRIGHT_GREEN) || !color.same(d.st.bg, color.index(208)))         { ret 8; }
+    if (!color.same(e.st.fg, color.rgb(10, 20, 30)) || !color.same(e.st.bg, color.rgb(40, 50, 60))) { ret 9; }
+    if (!color.same(f.st.fg, color.DEFAULT) || !color.same(f.st.bg, color.DEFAULT))                 { ret 10; }
+    ret 0;
+}
+
+test screen__cursor_motion_save_restore_and_erase {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt: Vt;
+    if (failed(init(?vt, T.allocator_of(?t), 4, 10, 10))) { ret 2; }
+    fin { dnit(?vt); }
+
+    if (failed(feed_str(?vt, "0123456789\r\nabcdefghij\r\nABCDEFGHIJ"))) { ret 3; }
+    # cursor save/restore with ESC 7/8 and CSI s/u
+    if (failed(feed_str(?vt, "\x1b[2;4H\x1b7\x1b[1;1H\x1b8X"))) { ret 4; }
+    if (at(?vt, 3, 1).ch != 'X')                                { ret 5; }
+
+    if (failed(feed_str(?vt, "\x1b[1;6H\x1b[s\x1b[3;2H\x1b[uY"))) { ret 6; }
+    if (at(?vt, 5, 0).ch != 'Y')                                  { ret 7; }
+
+    # erase line (0=to end, 1=from start, 2=whole) and erase chars (X)
+    if (failed(feed_str(?vt, "\x1b[1;5H\x1b[K\x1b[2;3H\x1b[1K\x1b[3;2H\x1b[3X"))) { ret 8; }
+    if (!row_is(?vt, 0, "0123"))                                                  { ret 9; }
+    if (!row_is(?vt, 1, "   Xefghij"))                                            { ret 10; }
+    if (!row_is(?vt, 2, "A   EFGHIJ"))                                            { ret 11; }
+
+    # insert/delete chars (@ and P)
+    if (failed(feed_str(?vt, "\x1b[1;2H\x1b[2@ZZ\x1b[1;1H\x1b[1P"))) { ret 12; }
+    if (!row_is(?vt, 0, "ZZ123"))                                    { ret 13; }
+
+    # erase display from cursor (0J) and to cursor (1J)
+    if (failed(feed_str(?vt, "\x1b[2;5H\x1b[0J")))          { ret 14; }
+    if (!row_is(?vt, 2, ""))                                { ret 15; }
+    if (at(?vt, 3, 1).ch != 'X' || at(?vt, 4, 1).ch != ' ') { ret 16; }
+    ret 0;
+}
+
+test screen__scroll_regions_and_scrollback_ring {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt: Vt;
+    if (failed(init(?vt, T.allocator_of(?t), 4, 10, 3))) { ret 2; }
+    fin { dnit(?vt); }
+
+    # push 6 lines through a 4-row screen with history_limit = 3
+    if (failed(feed_str(?vt, "L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5"))) { ret 3; }
+    if (history_len(?vt) != 2)                                     { ret 4; }
+    val h0: Slice[cell.Glyph] = history_row(?vt, 0);
+    val h1: Slice[cell.Glyph] = history_row(?vt, 1);
+    if (h0.size != 2 || h0.data[1].ch != '0') { ret 5; }
+    if (h1.size != 2 || h1.data[1].ch != '1') { ret 6; }
+
+    # wrap around the ring (limit 3)
+    if (failed(feed_str(?vt, "\r\nL6\r\nL7")))                                          { ret 7; }
+    if (history_len(?vt) != 3)                                                          { ret 8; }
+    if (history_row(?vt, 0).data[1].ch != '1' || history_row(?vt, 2).data[1].ch != '3') { ret 9; }
+
+    # DECSTBM scroll region rows 2..3 (1-based) preserves top (L4) and bottom (L7)
+    if (failed(feed_str(?vt, "\x1b[2;3r\x1b[3;1H\nNEW\x1b[r"))) { ret 10; }
+    if (!row_is(?vt, 0, "L4"))                                  { ret 11; }
+    if (!row_is(?vt, 1, "L6"))                                  { ret 12; }
+    if (!row_is(?vt, 2, "NEW"))                                 { ret 13; }
+    if (!row_is(?vt, 3, "L7"))                                  { ret 14; }
+    # scrolling inside top>0 region does not add to history
+    if (history_len(?vt) != 3) { ret 15; }
+    ret 0;
+}
+
+test screen__alt_screen_modes_osc_and_queries {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt: Vt;
+    if (failed(init(?vt, T.allocator_of(?t), 4, 12, 10))) { ret 2; }
+    fin { dnit(?vt); }
+
+    if (failed(feed_str(?vt, "main\x1b[3;5H")))                                      { ret 3; }
+    if (failed(feed_str(?vt, "\x1b[?1049halt\x1b[?1h\x1b[?2004h\x1b[?25l\x1b[?7l"))) { ret 4; }
+    if (!vt.alt || !vt.app || !vt.paste || vt.show || vt.wrap)                       { ret 5; }
+    if (!row_is(?vt, 0, "alt"))                                                      { ret 6; }
+
+    if (failed(feed_str(?vt, "\x1b[?1049l\x1b[?1l\x1b[?2004l\x1b[?25h\x1b[?7h"))) { ret 7; }
+    if (vt.alt || vt.app || vt.paste || !vt.show || !vt.wrap)                     { ret 8; }
+    if (!row_is(?vt, 0, "main") || vt.x != 4 || vt.y != 2)                        { ret 9; }
+
+    # OSC 0 and OSC 2 title (BEL and ST terminated)
+    if (failed(feed_str(?vt, "\x1b]0;first\x07\x1b]2;second\x1b\\"))) { ret 10; }
+    if (!view_eq_str(title(?vt), "second"))                           { ret 11; }
+
+    # DSR 5, DSR 6, primary DA, secondary DA
+    if (failed(feed_str(?vt, "\x1b[5n\x1b[6n\x1b[c\x1b[>c"))) { ret 12; }
+    var rep: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    fin { vector.dnit[u8](?rep); }
+    if (failed(take_reply(?vt, ?rep)))                                    { ret 13; }
+    if (vt.reply.len != 0)                                                { ret 14; }
+    if (!bytes_eq_str(?rep, "\x1b[0n\x1b[3;5R\x1b[?62;22c\x1b[>0;10;1c")) { ret 15; }
+    ret 0;
+}
+
+test screen__wide_graphemes_split_utf8_and_isolation {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt1: Vt;
+    var vt2: Vt;
+    if (failed(init(?vt1, T.allocator_of(?t), 3, 8, 10))) { ret 2; }
+    fin { dnit(?vt1); }
+    if (failed(init(?vt2, T.allocator_of(?t), 3, 8, 10))) { ret 3; }
+    fin { dnit(?vt2); }
+
+    # split UTF-8 + combining mark + skin-tone emoji across feeds
+    if (failed(feed_str(?vt1, "e\xCC\x81\xF0\x9F\x91\x8D"))) { ret 4; }
+    if (failed(feed_str(?vt1, "\xF0\x9F\x8F\xBD\xE4\xB8")))  { ret 5; }
+    if (failed(feed_str(?vt1, "\xADx")))                     { ret 6; }
+
+    # vt2 interns in different order: independent Graphemes store per instance
+    if (failed(feed_str(?vt2, "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD"))) { ret 7; }
+    var g1: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    var g2: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    fin {
+        vector.dnit[u8](?g1);
+        vector.dnit[u8](?g2);
+    }
+    if (failed(cell_bytes(?vt1, at(?vt1, 0, 0).ch, ?g1)))                                          { ret 8; }
+    if (failed(cell_bytes(?vt2, at(?vt2, 0, 0).ch, ?g2)))                                          { ret 8; }
+    if (!bytes_eq_str(?g1, "e\xCC\x81") || !bytes_eq_str(?g2, "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD")) { ret 8; }
+    if (at(?vt1, 2, 0).ch != 0 || at(?vt1, 3, 0).ch != 0x4E2D || at(?vt1, 4, 0).ch != 0 || at(?vt1, 5, 0).ch != 'x') {
+        ret 9;
+    }
+
+    # overwriting half of a wide character clears the other half
+    if (failed(feed_str(?vt1, "\x1b[1;5H!")))                 { ret 10; }
+    if (at(?vt1, 3, 0).ch != ' ' || at(?vt1, 4, 0).ch != '!') { ret 11; }
+
+    var snap: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    fin { vector.dnit[u8](?snap); }
+    if (failed(snapshot_text(?vt1, ?snap)))                                       { ret 12; }
+    if (!bytes_eq_str(?snap, "e\xCC\x81\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD !x\n\n")) { ret 13; }
+    ret 0;
+}
+
+test screen__resize_snapshot_strip_and_encode_key {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt: Vt;
+    if (failed(init(?vt, T.allocator_of(?t), 4, 10, 10))) { ret 2; }
+    fin { dnit(?vt); }
+
+    if (failed(feed_str(?vt, "row0\r\nrow1\r\nrow2\r\nrow3")))              { ret 3; }
+    if (failed(resize(?vt, 2, 6)))                                          { ret 4; }
+    if (vt.rows != 2 || vt.cols != 6 || vt.y != 1 || history_len(?vt) != 2) { ret 5; }
+
+    var snap: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    fin { vector.dnit[u8](?snap); }
+    if (failed(snapshot_text(?vt, ?snap)))  { ret 6; }
+    if (!bytes_eq_str(?snap, "row2\nrow3")) { ret 7; }
+
+    # strip_ansi removes SGR, OSC, CSI, ESC, and C0 controls while preserving UTF-8, \n, \t
+    val raw:      str        = "\x1b]0;mytitle\x07\x1b[38;2;255;0;0mHello\x07 \xE4\xB8\xAD\xE2\x9C\xA8\x1b[0m\t\r\n\x1b(Bworld";
+    var stripped: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    fin { vector.dnit[u8](?stripped); }
+    if (failed(strip_ansi(raw, str_len(raw), ?stripped)))                    { ret 8; }
+    if (!bytes_eq_str(?stripped, "Hello \xE4\xB8\xAD\xE2\x9C\xA8\t\nworld")) { ret 9; }
+
+    # encode_key in normal and DECCKM app mode with modifiers
+    var keys_out: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    fin { vector.dnit[u8](?keys_out); }
+    if (failed(encode_key(?vt, key.char('c', key.CTRL), ?keys_out)))          { ret 10; }
+    if (failed(encode_key(?vt, key.char('x', key.ALT), ?keys_out)))           { ret 11; }
+    if (failed(encode_key(?vt, key.special(key.UP, 0), ?keys_out)))           { ret 12; }
+    if (failed(encode_key(?vt, key.special(key.RIGHT, key.CTRL), ?keys_out))) { ret 13; }
+    if (failed(encode_key(?vt, key.special(key.DELETE, 0), ?keys_out)))       { ret 14; }
+    if (failed(encode_key(?vt, key.special(key.F1, 0), ?keys_out)))           { ret 15; }
+    if (failed(encode_key(?vt, key.special(key.F5, key.SHIFT), ?keys_out)))   { ret 16; }
+    vt.app = true;
+    if (failed(encode_key(?vt, key.special(key.UP, 0), ?keys_out)))         { ret 17; }
+    if (failed(encode_key(?vt, key.special(key.DOWN, key.ALT), ?keys_out))) { ret 18; }
+    if (!bytes_eq_str(?keys_out, "\x03\x1bx\x1b[A\x1b[1;5C\x1b[3~\x1bOP\x1b[15;2~\x1bOA\x1b[1;3B")) {
+        ret 19;
+    }
+    ret 0;
+}
+
+test screen__insert_lines_wrap_reset_and_rep {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt: Vt;
+    if (failed(init(?vt, T.allocator_of(?t), 4, 6, 0))) { ret 2; }
+    fin { dnit(?vt); }
+
+    # history_limit = 0 never stores scrollback
+    if (failed(feed_str(?vt, "1\r\n2\r\n3\r\n4\r\n5"))) { ret 3; }
+    if (history_len(?vt) != 0)                          { ret 4; }
+
+    # insert mode (IRM 4h/l) and REP (CSI b)
+    if (failed(feed_str(?vt, "\x1b[1;1Hac\x1b[1;2H\x1b[4hb\x1b[4l\x1b[1;5Hx\x1b[2b"))) { ret 5; }
+    if (!row_is(?vt, 0, "abc xx"))                                                     { ret 6; }
+    if (at(?vt, 5, 0).ch != 'x' || at(?vt, 0, 1).ch != 'x')                            { ret 7; }
+
+    # wrap off (?7l) pins at last column
+    if (failed(feed_str(?vt, "\x1b[?7l\x1b[2;1H123456789\x1b[?7h"))) { ret 8; }
+    if (!row_is(?vt, 1, "123459"))                                   { ret 9; }
+
+    # insert/delete lines (CSI L / M) and RI (ESC M) / SU / SD
+    if (failed(feed_str(?vt, "\x1b[2;1H\x1b[Ltop\x1b[2;1H\x1b[M"))) { ret 10; }
+    if (!row_is(?vt, 1, "123459"))                                  { ret 11; }
+    if (failed(feed_str(?vt, "\x1b[1;1H\x1bMTOP")))                 { ret 12; }
+    if (!row_is(?vt, 0, "TOP"))                                     { ret 13; }
+
+    # RIS (ESC c) resets grid, modes, and title
+    if (failed(feed_str(?vt, "\x1b]2;hi\x07\x1b[?1h\x1bc")))  { ret 14; }
+    if (vt.app || !row_is(?vt, 0, "") || title(?vt).len != 0) { ret 15; }
+    ret 0;
+}
+
+test screen__edge_cases_and_key_variants {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt: Vt;
+    if (failed(init(?vt, T.allocator_of(?t), 3, 6, 5))) { ret 2; }
+    fin { dnit(?vt); }
+
+    # out-of-bounds queries and clear_reply
+    if (at(?vt, -1, 0) != nil || at(?vt, 6, 0) != nil || at(?vt, 0, 3) != nil) { ret 3; }
+    if (history_row(?vt, 0).size != 0)                                         { ret 4; }
+    if (failed(feed_str(?vt, "\x1b[5n")))                                      { ret 5; }
+    if (vt.reply.len == 0)                                                     { ret 6; }
+    clear_reply(?vt);
+    if (vt.reply.len != 0) { ret 7; }
+
+    # invalid/interrupted UTF-8 yields U+FFFD
+    if (failed(feed_str(?vt, "\xE4\xB8!ok")))                                             { ret 8; }
+    if (at(?vt, 0, 0).ch != 0xFFFD || at(?vt, 1, 0).ch != '!' || at(?vt, 2, 0).ch != 'o') { ret 9; }
+
+    # CSI 2J and CSI 3J (clear scrollback)
+    if (failed(feed_str(?vt, "\r\na\r\nb\r\nc\x1b[2J\x1b[3J"))) { ret 10; }
+    if (history_len(?vt) != 0 || !row_is(?vt, 0, ""))           { ret 11; }
+
+    # remaining special keys
+    var out: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    fin { vector.dnit[u8](?out); }
+    if (failed(encode_key(?vt, key.special(key.HOME, 0), ?out)))             { ret 12; }
+    if (failed(encode_key(?vt, key.special(key.END, 0), ?out)))              { ret 13; }
+    if (failed(encode_key(?vt, key.special(key.INSERT, 0), ?out)))           { ret 14; }
+    if (failed(encode_key(?vt, key.special(key.PAGE_UP, 0), ?out)))          { ret 15; }
+    if (failed(encode_key(?vt, key.special(key.PAGE_DOWN, 0), ?out)))        { ret 16; }
+    if (failed(encode_key(?vt, key.special(key.TAB, key.SHIFT), ?out)))      { ret 17; }
+    if (failed(encode_key(?vt, key.special(key.BACKSPACE, 0), ?out)))        { ret 18; }
+    if (failed(encode_key(?vt, key.special(key.BACKSPACE, key.CTRL), ?out))) { ret 19; }
+    if (failed(encode_key(?vt, key.special(key.ENTER, key.ALT), ?out)))      { ret 20; }
+    if (failed(encode_key(?vt, key.special(key.ESCAPE, 0), ?out)))           { ret 21; }
+    if (failed(encode_key(?vt, key.special(key.F12, key.CTRL), ?out)))       { ret 22; }
+    if (!bytes_eq_str(?out, "\x1b[H\x1b[F\x1b[2~\x1b[5~\x1b[6~\x1b[Z\x7f\x08\x1b\r\x1b\x1b[24;5~")) {
+        ret 23;
+    }
+    ret 0;
+}
+
+test screen__oom_cleanup_is_leak_free {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    val alloc: *A.Allocator = T.allocator_of(?t);
+    val base:  usize        = T.attempt_count(?t);
+
+    # fail at 1st and 2nd allocations during init
+    T.fail_at_ordinal(?t, base + 1);
+    var v1: Vt;
+    if (!failed(init(?v1, alloc, 4, 10, 4))) { ret 2; }
+    if (T.leaked(?t))                        { ret 3; }
+
+    T.fail_at_ordinal(?t, base + 2);
+    var v2: Vt;
+    if (!failed(init(?v2, alloc, 4, 10, 4))) { ret 4; }
+    if (T.leaked(?t))                        { ret 5; }
+
+    # fail partway through feed (graphemes / scrollback / reply) and resize
+    var v3: Vt;
+    if (failed(init(?v3, alloc, 2, 6, 4))) { ret 6; }
+    T.fail_from_ordinal(?t, T.attempt_count(?t) + 1);
+    val fe: err[A.Error] = feed_str(?v3, "e\xCC\x81\r\nline2\r\nline3\x1b[6n");
+    val re: err[A.Error] = resize(?v3, 3, 8);
+    dnit(?v3);
+    if (!failed(fe) && !failed(re)) { ret 7; }
+    if (!T.clean(?t))               { ret 8; }
+    ret 0;
+}

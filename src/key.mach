@@ -1,0 +1,112 @@
+# key representation for VT input encoding
+#
+# a Key pairs a KeyKind (either a Unicode codepoint or a Special key constant)
+# with a modifier bitmask (SHIFT, ALT, CTRL).
+
+use std.types.bool.bool;
+use std.types.bool.false;
+
+# modifier bitflags for Key.mods
+pub val SHIFT: u8 = 1;
+pub val ALT:   u8 = 2;
+pub val CTRL:  u8 = 4;
+
+# non-character key identifiers
+pub def Special: u16;
+
+pub val UP:        Special = 1;
+pub val DOWN:      Special = 2;
+pub val LEFT:      Special = 3;
+pub val RIGHT:     Special = 4;
+pub val HOME:      Special = 5;
+pub val END:       Special = 6;
+pub val PAGE_UP:   Special = 7;
+pub val PAGE_DOWN: Special = 8;
+pub val INSERT:    Special = 9;
+pub val DELETE:    Special = 10;
+pub val BACKSPACE: Special = 11;
+pub val TAB:       Special = 12;
+pub val ENTER:     Special = 13;
+pub val ESCAPE:    Special = 14;
+pub val F1:        Special = 15;
+pub val F2:        Special = 16;
+pub val F3:        Special = 17;
+pub val F4:        Special = 18;
+pub val F5:        Special = 19;
+pub val F6:        Special = 20;
+pub val F7:        Special = 21;
+pub val F8:        Special = 22;
+pub val F9:        Special = 23;
+pub val F10:       Special = 24;
+pub val F11:       Special = 25;
+pub val F12:       Special = 26;
+
+# whether a key represents a Unicode character or a special key
+# ---
+# char:    Unicode codepoint
+# special: Special key constant
+pub tag KeyKind: u8 {
+    char:    u32;
+    special: Special;
+}
+
+# a key press with modifier flags
+# ---
+# kind: character codepoint or special key
+# mods: bitmask of SHIFT, ALT, CTRL
+pub rec Key {
+    kind: KeyKind;
+    mods: u8;
+}
+
+# construct a character key press
+# ---
+# cp:   Unicode codepoint
+# mods: modifier bitmask
+# ret:  constructed Key
+pub fun char(cp: u32, mods: u8) Key {
+    ret Key{kind: KeyKind.char{cp}, mods: mods};
+}
+
+# construct a special key press
+# ---
+# sp:   Special key constant
+# mods: modifier bitmask
+# ret:  constructed Key
+pub fun special(sp: Special, mods: u8) Key {
+    ret Key{kind: KeyKind.special{sp}, mods: mods};
+}
+
+# look up the Special constant for function key n (1..12)
+# ---
+# n:   function key number, clamped to 1..12
+# ret: Special constant F1..F12
+pub fun fn_key(n: u8) Special {
+    if (n <= 1)  { ret F1; }
+    if (n >= 12) { ret F12; }
+    ret F1 + (n - 1)::Special;
+}
+
+# whether two Keys represent the same key and modifiers
+# ---
+# a:   first key
+# b:   second key
+# ret: true when kind and mods match
+pub fun same(a: Key, b: Key) bool {
+    if (a.mods != b.mods) { ret false; }
+    if (sel a.kind.char)  { ret sel b.kind.char && a.kind.char == b.kind.char; }
+    ret sel b.kind.special && a.kind.special == b.kind.special;
+}
+
+test key__constructors_and_equality {
+    val c: Key = char('c', CTRL);
+    if (!sel c.kind.char)                     { ret 1; }
+    if (c.kind.char != 'c' || c.mods != CTRL) { ret 1; }
+
+    val f: Key = special(fn_key(5), SHIFT | ALT);
+    if (!sel f.kind.special)                                         { ret 2; }
+    if (f.kind.special != F5)                                        { ret 2; }
+    if (!same(f, Key{kind: KeyKind.special{F5}, mods: SHIFT | ALT})) { ret 3; }
+    if (same(c, f))                                                  { ret 4; }
+    ret 0;
+}

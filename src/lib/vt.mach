@@ -1,0 +1,13 @@
+# vt: headless VT100/xterm terminal emulator and key encoder
+
+#[testing]
+use std.runtime;
+use std.types.string.str;
+
+fwd vt.color;
+fwd vt.cell;
+fwd vt.width;
+fwd vt.key;
+fwd vt.screen;
+
+pub val VERSION: str = $mach.project.version;  # the library version
