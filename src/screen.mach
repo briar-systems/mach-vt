@@ -619,6 +619,26 @@ fun repair_range(vt: *Vt, x0: i32, y: i32, x1: i32) {
     }
 }
 
+# blank both cells of a wide character that has its second at (x, y), so that the cells
+# from x on may move away from those before it
+fun split(vt: *Vt, x: i32, y: i32) {
+    if (x < 1 || x >= vt.cols || at(vt, x, y).ch != 0) { ret; }
+    val left:  *cell.Glyph = at(vt, x - 1, y);
+    val right: *cell.Glyph = at(vt, x, y);
+    @left  = cell.blank(left.st);
+    @right = cell.blank(right.st);
+}
+
+# write blanks over [x0, x1), which cuts no wide character
+fun fill_blank(vt: *Vt, x0: i32, y: i32, x1: i32) {
+    val g: cell.Glyph = blank_with(vt);
+    var x: i32        = x0;
+    for (x < x1) {
+        @at(vt, x, y) = g;
+        x             = x + 1;
+    }
+}
+
 fun clear_range(vt: *Vt, x0: i32, y: i32, x1: i32) {
     if (x0 >= x1 || y < 0 || y >= vt.rows) { ret; }
     var lo: i32 = x0;
@@ -626,12 +646,7 @@ fun clear_range(vt: *Vt, x0: i32, y: i32, x1: i32) {
     if (lo < 0)       { lo = 0; }
     if (hi > vt.cols) { hi = vt.cols; }
     repair_range(vt, lo, y, hi);
-    val g: cell.Glyph = blank_with(vt);
-    var x: i32        = lo;
-    for (x < hi) {
-        @at(vt, x, y) = g;
-        x             = x + 1;
-    }
+    fill_blank(vt, lo, y, hi);
 }
 
 fun scroll_up(vt: *Vt, from: i32, n: i32, save_history: bool) err[A.Error] {
@@ -700,7 +715,7 @@ fun join_last(vt: *Vt, cp: u32) res[bool, A.Error] {
             ret res[bool, A.Error].ok{graphemes_cells(?vt.graphemes, cp) == 0};
         }
         if (vt.insert && vt.last_x + w < vt.cols) {
-            repair_range(vt, vt.last_x + w, vt.y, vt.cols);
+            split(vt, vt.cols - (w - was), vt.y);
             memory.move[cell.Glyph](
                 at(vt, vt.last_x + w, vt.y),
                 at(vt, vt.last_x + was, vt.y),
@@ -944,14 +959,15 @@ fun control(vt: *Vt, final: u8) err[A.Error] {
         val k: i32 = clamp(n, 1, vt.cols - vt.x);
         repair_range(vt, vt.x, vt.y, vt.x + k);
         memory.move[cell.Glyph](at(vt, vt.x, vt.y), at(vt, vt.x + k, vt.y), (vt.cols - vt.x - k)::usize);
-        clear_range(vt, vt.cols - k, vt.y, vt.cols);
+        # what is there still is what moved away, so it says nothing of the cells beside it
+        fill_blank(vt, vt.cols - k, vt.y, vt.cols);
     }
     or (final == '@') {
         val k: i32 = clamp(n, 1, vt.cols - vt.x);
-        repair_range(vt, vt.cols - k, vt.y, vt.cols);
-        repair_range(vt, vt.x, vt.y, vt.x + 1);
+        split(vt, vt.cols - k, vt.y);
+        split(vt, vt.x, vt.y);
         memory.move[cell.Glyph](at(vt, vt.x + k, vt.y), at(vt, vt.x, vt.y), (vt.cols - vt.x - k)::usize);
-        clear_range(vt, vt.x, vt.y, vt.x + k);
+        fill_blank(vt, vt.x, vt.y, vt.x + k);
     }
     or (final == 'X') { clear_range(vt, vt.x, vt.y, clamp(vt.x + n, 0, vt.cols)); }
     or (final == 'S') { ret scroll_up(vt, vt.top, clamp(n, 1, vt.bot - vt.top + 1), true); }
@@ -1815,6 +1831,106 @@ test screen__edge_cases_and_key_variants {
         ret 23;
     }
     ret 0;
+}
+
+test screen__insert_keeps_wide_characters_whole {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt: Vt;
+    if (failed(init(?vt, T.allocator_of(?t), 4, 8, 0))) { ret 2; }
+    fin { dnit(?vt); }
+
+    # one the cursor is on moves along whole, by CSI @ and in insert mode
+    if (failed(feed_str(?vt, "a\xE4\xB8\xADb\x1b[1;2H\x1b[@X")))           { ret 3; }
+    if (failed(feed_str(?vt, "\x1b[2;1Ha\xE4\xB8\xADb\x1b[2;2H\x1b[4hX"))) { ret 4; }
+    # and so does one after a character that grows
+    if (failed(feed_str(?vt, "\x1b[3;1H\xE4\xB8\xADb\x1b[3;1H\xE2\x9A\xA0\xEF\xB8\x8F"))) { ret 5; }
+    # one the cursor is in the middle of is split, and leaves nothing
+    if (failed(feed_str(?vt, "\x1b[4l\x1b[4;1Ha\xE4\xB8\xADb\x1b[4;3H\x1b[@"))) { ret 6; }
+    var got: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    fin { vector.dnit[u8](?got); }
+    if (failed(snapshot_text(?vt, ?got)))                                                                                        { ret 7; }
+    if (!view_eq_str(view(got.data, got.len), "aX\xE4\xB8\xADb\naX\xE4\xB8\xADb\n\xE2\x9A\xA0\xEF\xB8\x8F\xE4\xB8\xADb\na   b")) { ret 8; }
+}
+
+test screen__delete_keeps_what_moves {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var vt: Vt;
+    if (failed(init(?vt, T.allocator_of(?t), 1, 8, 0))) { ret 2; }
+    fin { dnit(?vt); }
+
+    # a wide character that moves out of the cells left behind takes nothing with it
+    if (failed(feed_str(?vt, "abcde\xE4\xB8\xADf\x1b[1;1H\x1b[2P"))) { ret 3; }
+    var got: Vector[u8] = vector.init[u8](T.allocator_of(?t));
+    fin { vector.dnit[u8](?got); }
+    if (failed(snapshot_text(?vt, ?got)))                          { ret 4; }
+    if (!view_eq_str(view(got.data, got.len), "cde\xE4\xB8\xADf")) { ret 5; }
+}
+
+# whether every wide character has both of its cells, and no second cell stands alone
+#[testing]
+fun wide_whole(vt: *Vt) bool {
+    var y: i32 = 0;
+    for (y < vt.rows) {
+        var x: i32 = 0;
+        for (x < vt.cols) {
+            val ch: u32 = at(vt, x, y).ch;
+            if (ch == 0) { ret false; }
+            if (graphemes_cells(?vt.graphemes, ch) == 2) {
+                x = x + 1;
+                if (x >= vt.cols || at(vt, x, y).ch != 0) { ret false; }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    ret true;
+}
+
+test screen__wide_characters_stay_whole_under_random_edits {
+    var t: T.Testing;
+    if (failed(T.init(?t))) { ret 1; }
+    fin { T.dnit(?t); }
+
+    val words: [12]str = [12]str{
+        "\xE4\xB8\xAD", "\xE6\x96\x87\xE4\xB8\xAD", "ab", "x", "\xE2\x9A\xA0\xEF\xB8\x8F", "e\xCC\x81",
+        "\r\n", "\t", "\x1b[4h", "\x1b[4l", "\x1b[?7l", "\x1b[?7h",
+    };
+    val finals: str = "@@PXKJLMSTCDHGbr";
+    var seed:   u64 = 88172645463325252;
+    var round:  i32 = 0;
+    for (round < 20) {
+        var vt: Vt;
+        if (failed(init(?vt, T.allocator_of(?t), 4, 9, 4))) { ret 2; }
+        fin { dnit(?vt); }
+
+        var step: i32 = 0;
+        for (step < 400) {
+            # xorshift
+            seed = seed ^ (seed << 13);
+            seed = seed ^ (seed >> 7);
+            seed = seed ^ (seed << 17);
+            val n: u8 = ((seed >> 16) % 9)::u8;
+            if (seed % 40 == 0) {
+                if (failed(resize(?vt, 2 + (n % 4)::i32, 5 + n::i32))) { ret 3; }
+            }
+            or (seed % 2 == 0) {
+                if (failed(feed_str(?vt, words[(seed >> 8) % 12]))) { ret 4; }
+            }
+            or {
+                var seq: [6]u8 = [6]u8{0x1B, '[', '0' + n, ';', '1' + ((seed >> 24) % 9)::u8, finals[(seed >> 8) % 16]};
+                if (failed(feed(?vt, ?seq[0], 6))) { ret 5; }
+            }
+            if (!wide_whole(?vt)) { ret 6; }
+            step = step + 1;
+        }
+        round = round + 1;
+    }
 }
 
 test screen__oom_cleanup_is_leak_free {
