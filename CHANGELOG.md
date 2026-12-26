@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-26
+
+### Fixed
+
+- Inserting before a wide character, by `CSI @` or as a character in insert mode grows, keeps it whole. Deleting with `CSI P` no longer blanks the character after a wide one (#3).
+
 ## [0.1.0] - 2026-12-26
 
 ### Added
