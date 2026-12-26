@@ -1,12 +1,66 @@
 # mach-vt
 
-## Build
+A headless VT100/xterm terminal emulator and key encoder written in [Mach](https://machlang.org).
+
+`mach-vt` depends only on `mach-std`, uses explicit caller-provided allocators,
+and keeps zero global mutable state so independent `Vt` instances can be driven
+concurrently across threads.
+
+## Usage
+
+Add `vt` to a Mach project:
+
+```sh
+mach dep add . vt --git https://github.com/briar-systems/mach-vt
+```
+
+Drive an emulator instance and inspect its screen or replies:
+
+```mach
+use A: std.allocator;
+use std.allocator.page;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.types.string.str_len;
+use vt.key;
+use vt.screen;
+
+fun example() {
+    var alloc: A.Allocator;
+    if (sel page.make(?alloc).err) { ret; }
+
+    var term: screen.Vt;
+    if (sel screen.init(?term, ?alloc, 24, 80, 1000).err) { ret; }
+    fin { screen.dnit(?term); }
+
+    val bytes: *u8 = "\x1b[32mhello\x1b[0m\r\nworld";
+    val _ = screen.feed(?term, bytes, str_len(bytes));
+
+    var text: Vector[u8] = vector.init[u8](?alloc);
+    fin { vector.dnit[u8](?text); }
+    val _ = screen.snapshot_text(?term, ?text);
+
+    var encoded: Vector[u8] = vector.init[u8](?alloc);
+    fin { vector.dnit[u8](?encoded); }
+    val _ = screen.encode_key(?term, key.special(key.UP, 0), ?encoded);
+}
+```
+
+## Modules
+
+- `vt.color`: `Color` (`default`, `ansi`, `index`, `rgb`), `Rgb`, named ANSI constants, and 256-color palette conversion.
+- `vt.cell`: `Style` (`fg`, `bg`, and bitflags `BOLD`, `DIM`, `ITALIC`, `UNDERLINE`, `BLINK`, `REVERSE`, `HIDDEN`, `STRIKE`) and `Glyph`.
+- `vt.width`: Unicode 16.0.0 cell width and grapheme cluster segmentation (`cells`, `next`, `is_control`, `text`).
+- `vt.key`: `KeyKind`, `Special` key constants (`UP`..`F12`), modifier flags (`SHIFT`, `ALT`, `CTRL`), and `Key`.
+- `vt.screen`: `Vt`, per-instance `Graphemes` store, `init`/`dnit`, `feed`, `resize`, `at`, `history_len`, `history_row`, `cell_bytes`, `title`, `take_reply`, `clear_reply`, `snapshot_text`, `strip_ansi`, and `encode_key`.
+
+## Build and Test
 
 ```sh
 mach dep pull .
-mach build .
-mach run .
-mach test . --timeout 5m
+mach fmt --check .
+mach build . --all
+mach test . --all
 ```
 
 ## Workflow
@@ -14,64 +68,8 @@ mach test . --timeout 5m
 `main` is the default and only long-lived branch. Work branches from it as
 `feat/<issue>` or `fix/<issue>` and returns through a pull request.
 
-`main` requires a pull request and a passing `gate` check. It cannot be deleted
-or force-pushed, and pull requests squash merge, so the pull request title is the
-commit. Repository admins can bypass these rules to cut a release. Once a `v*` tag
-is pushed, only an admin can move or delete it.
-
-A dependency pin names a release version, or a commit on the dependency's `main`
-when no release carries the change yet. Never a branch, and never a commit that
-lives only on a feature branch, since squash merges leave those unreachable.
-
 Commits follow [Conventional Commits](https://www.conventionalcommits.org), with
 the issue number as the scope: `fix(#12): reject a negative length`.
-
-Issues are labeled on independent axes:
-
-| axis | labels |
-| --- | --- |
-| semver magnitude | `patch`, `minor`, `major` |
-| kind of work | `feature`, `fix`, `removal`, `chore`, `performance` |
-| where, omitted for core code | `testing`, `tooling`, `doc` |
-| severity and state | `critical`, `blocked`, `parked`, `security` |
-| discussion | `discussion` |
-
-## CI
-
-`.github/workflows/ci.yml` runs on pull requests, on Linux. It checks formatting,
-builds every artifact for every target in `mach.toml`, and runs the unit tests of
-the targets the runner can execute. Targets no runner executes, such as a riscv target a
-project adds, are built, never tested. Nothing runs under emulation.
-
-To test on other hosts before merging, such as a darwin-specific change, dispatch
-it on the branch: `gh workflow run CI --ref <branch> -f runners='["macos-15"]'`.
-A project whose primary host is not Linux changes the default runner list in the
-`test` job's matrix.
-
-CI checks that the project builds and its unit tests pass. Integration, load or
-demo suites are not CI jobs. Run them locally.
-
-`gate` is the check the branch rules require. It fails if any job it needs
-failed or was cancelled.
-
-CI and CD install the newest mach release that satisfies the `mach` range in
-`mach.toml`, so the manifest is the only place the compiler version lives.
-`mach --version` in each run records which release built it.
-
-## Releases
-
-1. Set `version` in `mach.toml` and merge that into `main` as `chore(release): X.Y.Z`.
-2. Tag the merge commit and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-
-`.github/workflows/cd.yml` checks that the tag is on `main` and matches the manifest version,
-runs CI in the release profile on every host the project ships to (the
-`runners` list in `cd.yml`, trimmed to the targets it declares), cross-builds
-every artifact for every target in release, and publishes a GitHub release. Each artifact is packaged per target
-(`.zip` for Windows, `.tar.gz` elsewhere) with `SHA256SUMS`. Names and paths come
-from `mach build --plan`, so a new target or artifact needs no workflow change.
-The notes are the version's `CHANGELOG.md` section, or generated from merged pull
-requests when there is none. A tag with a prerelease part, such as `v1.0.0-rc.1`,
-is published as a prerelease.
 
 ## License
 

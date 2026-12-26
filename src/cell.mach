@@ -1,0 +1,121 @@
+# terminal grid cells and text styling
+#
+# a Glyph encodes either a single Unicode scalar (ch <= 0x10FFFF), a wide-cell
+# continuation marker (ch == 0), or an interned multi-codepoint grapheme index
+# into a Vt instance's Graphemes store (ch with GRAPHEME_BIT set).
+
+use std.types.bool.bool;
+use std.types.size.usize;
+
+use vt.color;
+
+# attribute bitflags for Style.attrs
+pub val BOLD:      u8 = 1;
+pub val DIM:       u8 = 2;
+pub val ITALIC:    u8 = 4;
+pub val UNDERLINE: u8 = 8;
+pub val BLINK:     u8 = 16;
+pub val REVERSE:   u8 = 32;
+pub val HIDDEN:    u8 = 64;
+pub val STRIKE:    u8 = 128;
+
+# bit set on Glyph.ch when the low 31 bits index an interned grapheme
+pub val GRAPHEME_BIT: u32 = 0x80000000;
+
+# text rendering style for a terminal cell
+# ---
+# fg:    foreground color
+# bg:    background color
+# attrs: bitmask of BOLD, DIM, ITALIC, UNDERLINE, BLINK, REVERSE, HIDDEN, STRIKE
+pub rec Style {
+    fg:    color.Color;
+    bg:    color.Color;
+    attrs: u8;
+}
+
+# one cell in the terminal grid
+# ---
+# ch: 0 for wide-character continuation, <= 0x10FFFF for scalar, or GRAPHEME_BIT | index
+# st: cell style
+pub rec Glyph {
+    ch: u32;
+    st: Style;
+}
+
+# construct a Style with foreground, background, and attribute flags
+# ---
+# fg:    foreground color
+# bg:    background color
+# attrs: attribute bitmask
+# ret:   constructed Style
+pub fun style(fg: color.Color, bg: color.Color, attrs: u8) Style {
+    ret Style{fg: fg, bg: bg, attrs: attrs};
+}
+
+# whether two styles have identical colors and attributes
+# ---
+# a:   first style
+# b:   second style
+# ret: true when fg, bg, and attrs all match
+pub fun same_style(a: Style, b: Style) bool {
+    ret a.attrs == b.attrs && color.same(a.fg, b.fg) && color.same(a.bg, b.bg);
+}
+
+# whether two glyphs have identical character representation and style
+# ---
+# a:   first glyph
+# b:   second glyph
+# ret: true when ch and st match
+pub fun same_glyph(a: Glyph, b: Glyph) bool {
+    ret a.ch == b.ch && same_style(a.st, b.st);
+}
+
+# whether a glyph is the trailing continuation half of a wide character
+# ---
+# g:   glyph to test
+# ret: true when g.ch == 0
+pub fun is_continuation(g: Glyph) bool {
+    ret g.ch == 0;
+}
+
+# whether a Glyph.ch value references an interned grapheme rather than a scalar
+# ---
+# ch:  Glyph.ch value
+# ret: true when GRAPHEME_BIT is set
+pub fun is_grapheme(ch: u32) bool {
+    ret (ch & GRAPHEME_BIT) != 0;
+}
+
+# extract the grapheme table index from a Glyph.ch value with GRAPHEME_BIT set
+# ---
+# ch:  Glyph.ch value
+# ret: zero-based grapheme store index
+pub fun grapheme_index(ch: u32) usize {
+    ret (ch & ~GRAPHEME_BIT)::usize;
+}
+
+# a blank space glyph with the given style
+# ---
+# st:  cell style
+# ret: space glyph
+pub fun blank(st: Style) Glyph {
+    ret Glyph{ch: ' ', st: st};
+}
+
+test cell__style_and_glyph_helpers {
+    val s1: Style = style(color.RED, color.DEFAULT, BOLD | UNDERLINE);
+    val s2: Style = style(color.RED, color.DEFAULT, BOLD | UNDERLINE);
+    val s3: Style = Style{};
+    if (!same_style(s1, s2)) { ret 1; }
+    if (same_style(s1, s3))  { ret 2; }
+
+    val g: Glyph = blank(s1);
+    if (g.ch != ' ' || is_continuation(g) || is_grapheme(g.ch)) { ret 3; }
+
+    val cont: Glyph = Glyph{ch: 0, st: s1};
+    if (!is_continuation(cont)) { ret 4; }
+
+    val gr: u32 = GRAPHEME_BIT | 42;
+    if (!is_grapheme(gr) || grapheme_index(gr) != 42) { ret 5; }
+    ret 0;
+}
